@@ -43,6 +43,23 @@ npm run logos:scrape -- --ai-provider openai --ai-model gpt-5.4-mini --limit 20 
 
 OpenAI runs are evaluation-only and cannot be used with `--apply`. Their manifest, previews, review CSV/HTML, and retrieval audit are written under `data/logos/openai/<model>/`; standard Ollama runs continue using `data/logos/`. This keeps each tested OpenAI model separate from the local Ollama output without a combined comparison mode.
 
+### Token-optimized OpenAI prompt experiment
+
+Use `--ai-prompt-mode token-optimized` to compare a lower-token OpenAI prompt without changing the standard OpenAI run. The experiment uses a stable cached policy prefix, compact candidate metadata, an eight-candidate retrieval cap per text-ranking call, and smaller structured-output ceilings. It writes to `data/logos/openai/<model>/token-optimized/`, so it does not overwrite the standard run for the same model.
+
+The console reports actual OpenAI input, output, and cached-input tokens separately for text retrieval and visual verification, both per school and in a run total. Compare quality in the two review pages before treating the experiment as a production replacement.
+
+```powershell
+# Standard baseline
+npm run logos:scrape -- --ai-provider openai --ai-model gpt-5.4-mini --limit 20 --seed logo-eval-004
+
+# Isolated token-optimized comparison
+npm run logos:scrape -- --ai-provider openai --ai-model gpt-5.4-mini --ai-prompt-mode token-optimized --limit 20 --seed logo-eval-004
+
+Invoke-Item .\data\logos\openai\gpt-5.4-mini\logo-review.html
+Invoke-Item .\data\logos\openai\gpt-5.4-mini\token-optimized\logo-review.html
+```
+
 ## Evaluation run
 
 From the repository root, reset prior local evaluation artifacts, evaluate a random balanced sample of 20 schools, and open the visual review:
@@ -58,7 +75,7 @@ The visual page shows the AI's one school-level choice and confidence once, then
 
 `data/logos/logo-retrieval-review.html` and `data/logos/logo-retrieval-review.csv` are the first-stage text-ranking audit for Ollama runs. OpenAI runs use the corresponding paths under `data/logos/openai/<model>/`. They list every discovered DOM asset, its element metadata and semantic ancestry, its batch rank, and whether the text model handed it to visual evaluation. Use them to tell whether a missing logo was never discovered or was excluded by the text-ranking layer. They do not make a claim that an asset is a logo.
 
-The scraper handles structured attributes such as Finalsite's `data-image-sizes` as JSON asset descriptors rather than as `srcset`; the audit therefore links to the actual asset URL. Favicons and web-manifest icons are shown as `deferred_favicon` and do not compete with ordinary assets in text ranking. They are only used as a last-resort visual fallback when no normal page asset reaches visual evaluation.
+The scraper handles structured attributes such as Finalsite's `data-image-sizes` as JSON asset descriptors rather than as `srcset`; the audit therefore links to the actual asset URL. Favicons and web-manifest icons are shown as `deferred_favicon` and do not compete with ordinary assets in text ranking. They are used only as a dedicated second visual pass when normal page assets do not produce an approved selection. A favicon must still be judged as a distinctive institutional monogram, seal, crest, or branding mark; generic browser, vendor, and UI icons remain ineligible.
 
 Responsive CDN renditions of the same versioned source image are collapsed before text ranking, downloading, and visual evaluation. Each HTML `<picture>` or `srcset` visual slot is also reduced to one representative candidate—preferring the largest declared source-set width—before it reaches the text model. Collapsed alternatives remain visible in the retrieval audit with status `collapsed_responsive_variant`.
 

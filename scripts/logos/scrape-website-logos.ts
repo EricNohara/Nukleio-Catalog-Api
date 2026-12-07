@@ -9,11 +9,14 @@ import type { Element } from "domhandler";
 import sharp, { type Metadata } from "sharp";
 import {
   OpenAILogoSelector,
+  OpenAISelectionValidationError,
   OllamaLogoSelector,
   type LogoCandidateKind,
+  type LogoPromptMode,
   type LogoResponseDetail,
   type LogoSelection,
   type LogoSelector,
+  type LogoTokenUsage,
 } from "./logo-selector.js";
 
 const execFileAsync = promisify(execFile);
@@ -46,6 +49,7 @@ const DEFAULT_OLLAMA_URL = "http://127.0.0.1:11434";
 const MAX_DISCOVERY_CANDIDATES = 144;
 const TEXT_RANK_BATCH_SIZE = 36;
 const TEXT_RANK_RESULT_SIZE = 12;
+const TEXT_EXPLORATION_RESULT_SIZE = 2;
 const MAX_HTML_BYTES = 2 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 512 * 1024;
@@ -77,6 +81,7 @@ type Options = {
   aiEnabled: boolean;
   aiProvider: AiProvider;
   aiModel: string;
+  aiPromptMode: LogoPromptMode;
   aiResponseDetail: LogoResponseDetail;
   aiThreshold: number;
   aiConcurrency: number;
@@ -99,7 +104,7 @@ type Candidate = {
   metadata: string;
   ancestry: string;
   pageRegion: string;
-  qualification: "strong" | "fallback";
+  qualification: "strong" | "exploration" | "fallback";
   initialScore: number;
   reasons: string[];
 };
@@ -201,6 +206,12 @@ type EvaluationResult = {
     visionExecutionMs: number;
     totalMs: number;
   };
+  usage: AiUsage;
+};
+
+type AiUsage = {
+  text: LogoTokenUsage;
+  vision: LogoTokenUsage;
 };
 
 type TextRankingResult = {
@@ -208,7 +219,30 @@ type TextRankingResult = {
   retrievalRows: RetrievalReviewRow[];
   queueWaitMs: number;
   executionMs: number;
+  usage: LogoTokenUsage;
 };
+
+function emptyTokenUsage(): LogoTokenUsage {
+  return {
+    inputTokens: 0,
+    outputTokens: 0,
+    cachedInputTokens: 0,
+    calls: 0,
+  };
+}
+
+function addTokenUsage(
+  total: LogoTokenUsage,
+  usage: LogoTokenUsage | undefined,
+): LogoTokenUsage {
+  if (!usage) return total;
+  return {
+    inputTokens: total.inputTokens + usage.inputTokens,
+    outputTokens: total.outputTokens + usage.outputTokens,
+    cachedInputTokens: total.cachedInputTokens + usage.cachedInputTokens,
+    calls: total.calls + usage.calls,
+  };
+}
 
 const ACCEPTABLE_AI_KINDS = new Set<LogoCandidateKind>([
   "logo",
@@ -348,6 +382,7 @@ Options:
   --no-ai                      Skip AI selection and retain deterministic rank-1 selection
   --ai-provider <provider>     ollama (default) or openai
   --ai-model <name>            Model for the selected provider (defaults: Ollama ${DEFAULT_OLLAMA_MODEL}; OpenAI ${DEFAULT_OPENAI_MODEL})
+  --ai-prompt-mode <mode>      standard (default) or token-optimized (OpenAI only)
   --ai-response-detail <mode>  compact (default) or diagnostic per-candidate assessments
   --ai-threshold <0..1>        Minimum AI confidence to auto-select (default: ${DEFAULT_AI_THRESHOLD})
   --ai-concurrency <count>     Concurrent AI requests; use 1 for local 6 GB Ollama (default: ${DEFAULT_AI_CONCURRENCY})
@@ -376,6 +411,7 @@ function parseOptions(argv: string[]): Options {
   let aiEnabled = true;
   let aiProvider: AiProvider = "ollama";
   let aiModel: string | undefined;
+  let aiPromptMode: LogoPromptMode = "standard";
   let aiResponseDetail: LogoResponseDetail = "compact";
   let aiThreshold = DEFAULT_AI_THRESHOLD;
   let aiConcurrency = DEFAULT_AI_CONCURRENCY;
@@ -414,7 +450,7 @@ function parseOptions(argv: string[]): Options {
       continue;
     }
     if (
-      ["--seed", "--ai-provider", "--ai-model", "--ai-response-detail", "--ollama-url", "--ai-keep-alive"].includes(
+      ["--seed", "--ai-provider", "--ai-model", "--ai-prompt-mode", "--ai-response-detail", "--ollama-url", "--ai-keep-alive"].includes(
         argument,
       )
     ) {
@@ -429,6 +465,11 @@ function parseOptions(argv: string[]): Options {
         aiProvider = value;
       }
       if (argument === "--ai-model") aiModel = value;
+      if (argument === "--ai-prompt-mode") {
+        if (value !== "standard" && value !== "token-optimized")
+          throw new Error("--ai-prompt-mode must be standard or token-optimized.");
+        aiPromptMode = value;
+      }
       if (argument === "--ai-response-detail") {
         if (value !== "compact" && value !== "diagnostic") throw new Error("--ai-response-detail must be compact or diagnostic.");
         aiResponseDetail = value;
@@ -500,6 +541,8 @@ function parseOptions(argv: string[]): Options {
     throw new Error(
       "--apply is currently available only with --ai-provider ollama; OpenAI mode is evaluation-only.",
     );
+  if (aiProvider === "ollama" && aiPromptMode !== "standard")
+    throw new Error("--ai-prompt-mode token-optimized is available only with --ai-provider openai.");
   return {
     limit,
     seed,
@@ -514,6 +557,7 @@ function parseOptions(argv: string[]): Options {
     aiModel:
       aiModel ??
       (aiProvider === "openai" ? DEFAULT_OPENAI_MODEL : DEFAULT_OLLAMA_MODEL),
+    aiPromptMode,
     aiResponseDetail,
     aiThreshold,
     aiConcurrency,
@@ -672,10 +716,22 @@ function normalizeUrl(value: string, base?: string): string | null {
     if (normalized.protocol !== "http:" && normalized.protocol !== "https:")
       return null;
     normalized.hash = "";
+    completeWixTransformUrl(normalized);
     return normalized.toString();
   } catch {
     return null;
   }
+}
+
+function completeWixTransformUrl(url: URL): void {
+  // Wix image transforms normally end with the original media filename. Some
+  // responsive `srcset` values are cut off at the width transform, leaving a
+  // non-downloadable URL such as `/media/id.png/v1/fill/w_252`.
+  if (!url.hostname.endsWith("wixstatic.com")) return;
+  const match = url.pathname.match(
+    /^\/media\/([^/]+)\/v1\/(?:fill|fit)\/[^/]+$/i,
+  );
+  if (match?.[1]) url.pathname = `${url.pathname}/${match[1]}`;
 }
 
 function assetIdentity(url: string): string {
@@ -748,10 +804,7 @@ function tokenScore(value: string): { score: number; reasons: string[] } {
 }
 
 function parseSrcset(value: string): string[] {
-  return value
-    .split(",")
-    .map((entry) => entry.trim().split(/\s+/)[0])
-    .filter(Boolean);
+  return srcsetVariants(value).map((variant) => variant.url);
 }
 
 function jsonAssetUrls(value: string): string[] {
@@ -771,7 +824,7 @@ function jsonAssetUrls(value: string): string[] {
         for (const [key, nested] of Object.entries(item)) {
           if (
             typeof nested === "string" &&
-            ["url", "src", "href"].includes(key.toLowerCase())
+            ["url", "src", "href", "uri"].includes(key.toLowerCase())
           )
             urls.push(nested);
           else collect(nested);
@@ -792,7 +845,7 @@ function hasPositiveLogoSignal(value: string): boolean {
 }
 
 function rejectedAsset(value: string): boolean {
-  return /recaptcha|gstatic\.com|wp-includes\/images\/w-logo|(?:social.*sprite|sprite.*social)|(?:facebook|twitter|linkedin)[-_]?button|powered\s+by\s+edlio|\bedlio\b|\baeries\b|google[-_ ]?translate|(?:search|menu|close)[-_ ]?icon/i.test(
+  return /recaptcha|gstatic\.com|wp-includes\/images\/w-logo|(?:social.*sprite|sprite.*social)|(?:facebook|twitter|linkedin|instagram|youtube|tiktok|pinterest)[-_]?button|powered\s+by\s+edlio|\bedlio\b|\baeries\b|google[-_ ]?translate|(?:search|menu|close)[-_ ]?icon|print[_-]?flag|event[_-]?placeholder|(?:accredit(?:ed|ation)?|certification|membership|ranking|award)[_-]?(?:badge|logo|mark)|(?:neasc|cognia)[_-]?(?:badge|logo|mark)/i.test(
     value,
   );
 }
@@ -818,6 +871,12 @@ function likelyNonLogoAsset(value: string): boolean {
   );
 }
 
+function likelyUiAsset(value: string): boolean {
+  return /(?:^|[\s_\-./:=])(menu|search|close|chevron|arrow|play|pause|carousel|social|facebook|twitter|linkedin|youtube|instagram|tiktok|pinterest|translate|accessibility|print[_-]?flag|placeholder)(?:$|[\s_\-./:=])/i.test(
+    value,
+  );
+}
+
 function inlineSvgHasDirectLogoContext(context: string): boolean {
   return /(?:^|[\s_\-./:=])(?:logo|wordmark|brand(?:ing)?|identity|emblem|crest|seal|masthead)(?:$|[\s_\-./:=])/i.test(
     context,
@@ -832,10 +891,21 @@ function outputDirectoryName(value: string): string {
   return normalized || "default-model";
 }
 
-function configureOutputDirectory(provider: AiProvider, model: string): void {
+function configureOutputDirectory(
+  provider: AiProvider,
+  model: string,
+  promptMode: LogoPromptMode,
+): void {
   OUTPUT_DIR =
     provider === "openai"
-      ? path.join(LOGOS_DIR, "openai", outputDirectoryName(model))
+      ? promptMode === "token-optimized"
+        ? path.join(
+            LOGOS_DIR,
+            "openai",
+            outputDirectoryName(model),
+            "token-optimized",
+          )
+        : path.join(LOGOS_DIR, "openai", outputDirectoryName(model))
       : LOGOS_DIR;
   REVIEW_CSV = path.join(OUTPUT_DIR, "logo-review.csv");
   MANIFEST_CSV = path.join(OUTPUT_DIR, "logo-manifest.csv");
@@ -1056,14 +1126,15 @@ function elementAssetUrls(element: Element): string[] {
 }
 
 function srcsetVariants(value: string): ImageAssetVariant[] {
-  return value
-    .split(",")
-    .map((entry) => {
-      const [url, descriptor] = entry.trim().split(/\s+/, 2);
-      const width = Number(descriptor?.match(/^(\d+)w$/i)?.[1] ?? 0);
-      return url ? { url, width } : null;
-    })
-    .filter((variant): variant is ImageAssetVariant => variant !== null);
+  // Wix and similar CDNs use commas inside transformation URLs. Splitting on
+  // commas turns a valid source into fragments such as `/al_c`.
+  const variants: ImageAssetVariant[] = [];
+  const pattern = /((?:https?:\/\/|\/)[^\s]+?)(?:\s+(\d+)w)?(?:\s*,\s*|$)/gi;
+  for (const match of value.matchAll(pattern)) {
+    const url = match[1]?.trim();
+    if (url) variants.push({ url, width: Number(match[2] ?? 0) });
+  }
+  return variants;
 }
 
 function elementAssetVariants(element: Element): ImageAssetVariant[] {
@@ -1124,8 +1195,16 @@ function isFaviconCandidate(candidate: Candidate): boolean {
   return (
     candidate.source === "document-icon" ||
     candidate.source === "web-manifest" ||
-    candidate.source === "favicon-fallback"
+    candidate.source === "favicon-fallback" ||
+    /(?:^|[/_.-])(?:favicon|apple-touch-icon|mask-icon|shortcut-icon)(?:$|[/_.-])/i.test(
+      candidate.url ?? "",
+    )
   );
+}
+
+function isClearlyUiCandidate(candidate: Candidate): boolean {
+  return rejectedAsset(`${candidate.url ?? ""} ${candidate.metadata}`) ||
+    likelyUiAsset(`${candidate.url ?? ""} ${candidate.metadata}`);
 }
 
 function isAcceptableAiAssessment(
@@ -1134,11 +1213,25 @@ function isAcceptableAiAssessment(
   faviconFallback: boolean,
 ): boolean {
   if (!assessment?.eligible) return false;
+  return isAllowedAiKind(candidate, assessment.kind, faviconFallback);
+}
+
+function isAllowedAiKind(
+  candidate: CandidateResult,
+  kind: LogoCandidateKind,
+  faviconFallback: boolean,
+): boolean {
   return (
-    ACCEPTABLE_AI_KINDS.has(assessment.kind) ||
+    ACCEPTABLE_AI_KINDS.has(kind) ||
+    // The VLM uses "icon" for compact, standalone institutional marks such
+    // as monograms. Normal-page candidates have already passed discovery and
+    // text ranking, so an eligible icon may be an official branding mark.
+    (!isFaviconCandidate(candidate.candidate) &&
+      !isClearlyUiCandidate(candidate.candidate) &&
+      kind === "icon") ||
     (faviconFallback &&
       isFaviconCandidate(candidate.candidate) &&
-      assessment.kind === "icon")
+      kind === "icon")
   );
 }
 
@@ -1182,6 +1275,12 @@ function addImageCandidate(
     source === "document-icon" ||
     source === "web-manifest" ||
     source === "favicon-fallback";
+  const headerExploration =
+    genericImageSource &&
+    pageRegion === "header" &&
+    !explicitSignal &&
+    !likelyNonLogoAsset(assetText) &&
+    !likelyUiAsset(`${signalText} ${ancestry}`);
   if (source === "css-background" && !explicitSignal) return;
   if (!genericImageSource && !fallbackSource && !explicitSignal) return;
   const contextScore = genericImageSource
@@ -1197,7 +1296,11 @@ function addImageCandidate(
     metadata: signalText.replace(/\s+/g, " ").trim().slice(0, 500),
     ancestry,
     pageRegion,
-    qualification: explicitSignal ? "strong" : "fallback",
+    qualification: explicitSignal
+      ? "strong"
+      : headerExploration
+        ? "exploration"
+        : "fallback",
     initialScore:
       baseScore +
       urlSignals.score +
@@ -1210,6 +1313,7 @@ function addImageCandidate(
       ...contextSignals.reasons.map((reason) => `context-${reason}`),
       ...institutionSignals.reasons,
       ...structureSignals.reasons,
+      ...(headerExploration ? ["exploration:header"] : []),
     ],
   });
 }
@@ -1257,7 +1361,11 @@ function addInlineSvgCandidate(
     metadata: signals.replace(/\s+/g, " ").trim().slice(0, 500),
     ancestry,
     pageRegion,
-    qualification: strongSignal ? "strong" : "fallback",
+    qualification: strongSignal
+      ? "strong"
+      : identityFallback
+        ? "exploration"
+        : "fallback",
     initialScore:
       (strongSignal ? 65 : 28) +
       tokenSignals.score +
@@ -1268,6 +1376,7 @@ function addInlineSvgCandidate(
       ...tokenSignals.reasons,
       ...institutionSignals.reasons,
       ...structureSignals.reasons,
+      ...(!strongSignal && identityFallback ? ["exploration:header"] : []),
     ],
   });
   return null;
@@ -1683,9 +1792,12 @@ async function fetchPage(
   url: string,
   options: Options,
   limiter: HostLimiter,
-): Promise<{ finalUrl: string; html: string }> {
+): Promise<{ finalUrl: string; html: string; status: number }> {
   const response = await fetchWithRetry(url, options, limiter);
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  // A branded 404 page can still provide the school's header and logo. Only
+  // HTML 404 pages are useful; every other non-success response is skipped.
+  if (!response.ok && response.status !== 404)
+    throw new Error(`HTTP ${response.status}`);
   const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
   if (
     contentType &&
@@ -1696,7 +1808,11 @@ async function fetchPage(
     throw new Error(`Not HTML: ${contentType}`);
   }
   const bytes = await readResponse(response, MAX_HTML_BYTES);
-  return { finalUrl: response.url, html: bytes.toString("utf8") };
+  return {
+    finalUrl: response.url,
+    html: bytes.toString("utf8"),
+    status: response.status,
+  };
 }
 
 async function fetchJson(
@@ -1931,6 +2047,7 @@ async function rankCandidateInventory(
   candidates: Candidate[],
   selector: LogoSelector,
   aiQueue: WorkQueue,
+  maxCandidates: number,
 ): Promise<TextRankingResult> {
   const indexed = candidates.map((candidate, index) => ({
     candidate,
@@ -1939,9 +2056,18 @@ async function rankCandidateInventory(
   const rankable = indexed.filter(
     ({ candidate }) => !isFaviconCandidate(candidate),
   );
+  const exploration = rankable
+    .filter(({ candidate }) => candidate.qualification === "exploration")
+    .sort(
+      (left, right) =>
+        right.candidate.initialScore - left.candidate.initialScore ||
+        left.candidate.key.localeCompare(right.candidate.key),
+    )
+    .slice(0, Math.min(TEXT_EXPLORATION_RESULT_SIZE, maxCandidates));
   const shortlisted: Array<{ candidate: Candidate; index: number }> = [];
   let queueWaitMs = 0;
   let executionMs = 0;
+  let usage = emptyTokenUsage();
   const retrievalRows = new Map<number, RetrievalReviewRow>(
     indexed.map(({ candidate, index }) => [
       index,
@@ -1955,6 +2081,54 @@ async function rankCandidateInventory(
       }),
     ]),
   );
+  const finalize = (
+    textRanked: Array<{ candidate: Candidate; index: number }>,
+  ): TextRankingResult => {
+    const explorationIndexes = new Set(exploration.map((entry) => entry.index));
+    // Keep these candidates even when the text model did rank them. The
+    // point of this small lane is to let the visual model inspect a couple
+    // of otherwise weakly-labelled header marks, rather than letting a
+    // text-only ordering push them below the visual cap.
+    const explorationToReserve = exploration;
+    const ordinaryRanked = textRanked.filter(
+      (entry) => !explorationIndexes.has(entry.index),
+    );
+    const firstPassCount = Math.max(
+      0,
+      maxCandidates - explorationToReserve.length,
+    );
+    const visualFirst = [
+      ...ordinaryRanked.slice(0, firstPassCount),
+      ...explorationToReserve,
+      ...textRanked.filter(
+        (entry) =>
+          !ordinaryRanked.slice(0, firstPassCount).some(
+            (selected) => selected.index === entry.index,
+          ) &&
+          !explorationToReserve.some((selected) => selected.index === entry.index),
+      ),
+    ];
+    const selected = visualFirst.slice(0, TEXT_RANK_RESULT_SIZE);
+    for (const [rank, entry] of selected.entries()) {
+      const row = retrievalRows.get(entry.index);
+      if (!row) continue;
+      retrievalRows.set(entry.index, {
+        ...row,
+        final_rank: String(rank + 1),
+        status:
+          entry.candidate.qualification === "exploration"
+            ? "selected_for_visual_exploration"
+            : "selected_for_visual",
+      });
+    }
+    return {
+      candidates: selected.map((entry) => entry.candidate),
+      retrievalRows: [...retrievalRows.values()],
+      queueWaitMs,
+      executionMs,
+      usage,
+    };
+  };
   for (
     let offset = 0;
     offset < rankable.length;
@@ -1981,6 +2155,7 @@ async function rankCandidateInventory(
     queueWaitMs += timedRanking.queueWaitMs;
     executionMs += timedRanking.executionMs;
     const ranking = timedRanking.value;
+    usage = addTokenUsage(usage, ranking.usage);
     for (const [rank, localIndex] of ranking.candidateIndexes.entries()) {
       const entry = batch[localIndex - 1];
       if (entry && !shortlisted.some((item) => item.index === entry.index)) {
@@ -1996,30 +2171,8 @@ async function rankCandidateInventory(
       }
     }
   }
-  if (shortlisted.length === 0)
-    return {
-      candidates: [],
-      retrievalRows: [...retrievalRows.values()],
-      queueWaitMs,
-      executionMs,
-    };
-  if (shortlisted.length <= TEXT_RANK_RESULT_SIZE) {
-    for (const [rank, entry] of shortlisted.entries()) {
-      const row = retrievalRows.get(entry.index);
-      if (row)
-        retrievalRows.set(entry.index, {
-          ...row,
-          final_rank: String(rank + 1),
-          status: "selected_for_visual",
-        });
-    }
-    return {
-      candidates: shortlisted.map((entry) => entry.candidate),
-      retrievalRows: [...retrievalRows.values()],
-      queueWaitMs,
-      executionMs,
-    };
-  }
+  if (shortlisted.length === 0) return finalize([]);
+  if (shortlisted.length <= TEXT_RANK_RESULT_SIZE) return finalize(shortlisted);
   const timedFinalRanking = await aiQueue.runWithTiming(() =>
     selector.rankCandidates({
       institution,
@@ -2037,25 +2190,13 @@ async function rankCandidateInventory(
   queueWaitMs += timedFinalRanking.queueWaitMs;
   executionMs += timedFinalRanking.executionMs;
   const finalRanking = timedFinalRanking.value;
-  const rankedCandidates = finalRanking.candidateIndexes
-    .map((localIndex) => shortlisted[localIndex - 1]?.candidate)
-    .filter((candidate): candidate is Candidate => candidate !== undefined);
-  for (const [rank, localIndex] of finalRanking.candidateIndexes.entries()) {
-    const entry = shortlisted[localIndex - 1];
-    const row = entry ? retrievalRows.get(entry.index) : undefined;
-    if (entry && row)
-      retrievalRows.set(entry.index, {
-        ...row,
-        final_rank: String(rank + 1),
-        status: "selected_for_visual",
-      });
-  }
-  return {
-    candidates: rankedCandidates,
-    retrievalRows: [...retrievalRows.values()],
-    queueWaitMs,
-    executionMs,
-  };
+  usage = addTokenUsage(usage, finalRanking.usage);
+  const rankedEntries = finalRanking.candidateIndexes
+    .map((localIndex) => shortlisted[localIndex - 1])
+    .filter((entry): entry is { candidate: Candidate; index: number } =>
+      Boolean(entry),
+    );
+  return finalize(rankedEntries);
 }
 
 async function evaluateInstitution(
@@ -2075,6 +2216,10 @@ async function evaluateInstitution(
     visionExecutionMs: 0,
     totalMs: 0,
   };
+  const usage: AiUsage = {
+    text: emptyTokenUsage(),
+    vision: emptyTokenUsage(),
+  };
   const discoveryAuditEntries: DiscoveryAuditEntry[] = [];
   const complete = (
     reviewRows: ReviewRow[],
@@ -2088,6 +2233,7 @@ async function evaluateInstitution(
       ),
     ],
     timings: { ...timings, totalMs: Date.now() - startedAt },
+    usage,
   });
   const website = normalizeUrl(institution.website);
   if (!website)
@@ -2199,11 +2345,13 @@ async function evaluateInstitution(
         inventory,
         selector,
         aiQueue,
+        options.maxCandidates,
       );
       discoveryList = ranked.candidates;
       retrievalRows = ranked.retrievalRows;
       timings.textQueueWaitMs = ranked.queueWaitMs;
       timings.textExecutionMs = ranked.executionMs;
+      usage.text = ranked.usage;
       if (discoveryList.length === 0 && faviconInventory.length > 0)
         useFaviconFallback();
     } catch (error) {
@@ -2319,116 +2467,224 @@ async function evaluateInstitution(
     );
   }
 
-  if (selector) {
-    const retrievalOrder = new Map(
-      discoveryList.map((candidate, index) => [candidate.key, index]),
-    );
-    converted.sort(
-      (left, right) =>
-        (retrievalOrder.get(left.candidate.key) ?? Number.MAX_SAFE_INTEGER) -
-        (retrievalOrder.get(right.candidate.key) ?? Number.MAX_SAFE_INTEGER),
-    );
-  } else {
-    converted.sort(
-      (left, right) =>
-        right.score - left.score || left.finalUrl.localeCompare(right.finalUrl),
-    );
-  }
-  const uniqueConverted = new Map<string, CandidateResult>();
-  for (const candidate of converted) {
-    const fingerprint = createHash("sha256")
-      .update(candidate.preview)
-      .digest("hex");
-    if (!uniqueConverted.has(fingerprint))
-      uniqueConverted.set(fingerprint, candidate);
-  }
-  const selected = [...uniqueConverted.values()].slice(
-    0,
-    options.maxCandidates,
-  );
-  for (const [index, candidate] of selected.entries()) {
-    await Promise.all([
-      writeFile(
-        path.join(PREVIEW_DIR, previewFileName(institution.id, index + 1)),
-        candidate.preview,
-      ),
-      makeVisionPreview(candidate.preview).then((preview) =>
+  const prepareSelected = (items: CandidateResult[]): CandidateResult[] => {
+    if (selector) {
+      const retrievalOrder = new Map(
+        discoveryList.map((candidate, index) => [candidate.key, index]),
+      );
+      items.sort(
+        (left, right) =>
+          (retrievalOrder.get(left.candidate.key) ?? Number.MAX_SAFE_INTEGER) -
+          (retrievalOrder.get(right.candidate.key) ?? Number.MAX_SAFE_INTEGER),
+      );
+    } else {
+      items.sort(
+        (left, right) =>
+          right.score - left.score ||
+          left.finalUrl.localeCompare(right.finalUrl),
+      );
+    }
+    const unique = new Map<string, CandidateResult>();
+    for (const candidate of items) {
+      const fingerprint = createHash("sha256")
+        .update(candidate.preview)
+        .digest("hex");
+      if (!unique.has(fingerprint)) unique.set(fingerprint, candidate);
+    }
+    return [...unique.values()].slice(0, options.maxCandidates);
+  };
+  const writeCandidatePreviews = async (
+    candidates: CandidateResult[],
+  ): Promise<void> => {
+    for (const [index, candidate] of candidates.entries()) {
+      await Promise.all([
         writeFile(
-          path.join(
-            PREVIEW_DIR,
-            visionPreviewFileName(institution.id, index + 1),
-          ),
-          preview,
+          path.join(PREVIEW_DIR, previewFileName(institution.id, index + 1)),
+          candidate.preview,
         ),
-      ),
-    ]);
-  }
-
-  let selection: LogoSelection | null = null;
-  let aiStatus = selector ? "error" : "disabled";
-  let aiError = "";
-  if (selector && aiQueue) {
+        makeVisionPreview(candidate.preview).then((preview) =>
+          writeFile(
+            path.join(
+              PREVIEW_DIR,
+              visionPreviewFileName(institution.id, index + 1),
+            ),
+            preview,
+          ),
+        ),
+      ]);
+    }
+  };
+  const runVisualSelection = async (
+    candidates: CandidateResult[],
+    faviconFallback: boolean,
+  ): Promise<{
+    selection: LogoSelection | null;
+    status: string;
+    error: string;
+    queueWaitMs: number;
+    executionMs: number;
+    usage: LogoTokenUsage;
+  }> => {
+    if (!selector || !aiQueue)
+      return {
+        selection: null,
+        status: "disabled",
+        error: "",
+        queueWaitMs: 0,
+        executionMs: 0,
+        usage: emptyTokenUsage(),
+      };
     try {
+      // Text ranking decides which assets are worth paying to inspect, but it
+      // must not make Candidate 1 look inherently better to the VLM. Keep a
+      // stable seeded shuffle so a rerun can still be reproduced.
+      const presented = shuffle(
+        candidates.map((candidate, originalIndex) => ({
+          candidate,
+          originalIndex,
+        })),
+        seededRandom(
+          `${options.seed}:${institution.id}:visual:${faviconFallback ? "favicon" : "page"}`,
+        ),
+      );
       const timedSelection = await aiQueue.runWithTiming(() =>
         selector.select({
           institution,
-          allowFaviconFallback: usingFaviconFallback,
-          candidates: selected.map((candidate, index) => ({
+          allowFaviconFallback: faviconFallback,
+          candidates: presented.map(({ candidate, originalIndex }, index) => ({
             index: index + 1,
             previewPath: path.join(
               PREVIEW_DIR,
-              visionPreviewFileName(institution.id, index + 1),
+              visionPreviewFileName(institution.id, originalIndex + 1),
             ),
             source: candidate.candidate.source,
             sourcePageUrl: candidate.candidate.sourcePageUrl,
             candidateUrl: candidate.finalUrl,
             metadata: candidate.candidate.metadata,
+            ancestry: candidate.candidate.ancestry,
+            pageRegion: candidate.candidate.pageRegion,
           })),
         }),
       );
-      selection = timedSelection.value;
-      timings.visionQueueWaitMs = timedSelection.queueWaitMs;
-      timings.visionExecutionMs = timedSelection.executionMs;
-      const selectionResult = selection;
+      const rawSelection = timedSelection.value;
+      const toOriginalIndex = (presentedIndex: number): number =>
+        (presented[presentedIndex - 1]?.originalIndex ?? -1) + 1;
+      const selection: LogoSelection = {
+        ...rawSelection,
+        candidateIndex:
+          rawSelection.candidateIndex === null
+            ? null
+            : toOriginalIndex(rawSelection.candidateIndex),
+        assessments: rawSelection.assessments.map((assessment) => ({
+          ...assessment,
+          index: toOriginalIndex(assessment.index),
+        })),
+      };
       const chosenAssessment =
-        selectionResult.candidateIndex === null
+        selection.candidateIndex === null
           ? null
-          : (selectionResult.assessments.find(
-              (assessment) =>
-                assessment.index === selectionResult.candidateIndex,
+          : (selection.assessments.find(
+              (assessment) => assessment.index === selection.candidateIndex,
             ) ?? null);
-      aiStatus =
-        selectionResult.candidateIndex === null
+      const status =
+        selection.candidateIndex === null
           ? "no_match"
-          : !isAcceptableAiAssessment(
-                selected[selectionResult.candidateIndex - 1],
-                chosenAssessment,
-                usingFaviconFallback,
-              )
+          : !chosenAssessment?.eligible
+            ? "not_eligible"
+            : !isAllowedAiKind(
+                  candidates[selection.candidateIndex - 1],
+                  chosenAssessment.kind,
+                  faviconFallback,
+                )
             ? "rejected_kind"
-            : selectionResult.confidence >= options.aiThreshold
+            : selection.confidence >= options.aiThreshold
               ? "accepted"
               : "below_threshold";
+      return {
+        selection,
+        status,
+        error: "",
+        queueWaitMs: timedSelection.queueWaitMs,
+        executionMs: timedSelection.executionMs,
+        usage: selection.usage ?? emptyTokenUsage(),
+      };
     } catch (error) {
-      aiError = cleanError(error);
+      return {
+        selection: null,
+        status: "error",
+        error: cleanError(error),
+        queueWaitMs: 0,
+        executionMs: 0,
+        usage:
+          error instanceof OpenAISelectionValidationError
+            ? error.usage
+            : emptyTokenUsage(),
+      };
     }
-  }
-  const aiAcceptedRank =
-    selection &&
-    selection.candidateIndex !== null &&
-    selection.confidence >= options.aiThreshold &&
-    (() => {
-      const assessment = selection.assessments.find(
-        (item) => item.index === selection.candidateIndex,
-      );
-      return isAcceptableAiAssessment(
-        selected[selection.candidateIndex - 1],
-        assessment,
-        usingFaviconFallback,
-      );
-    })()
+  };
+
+  let selected = prepareSelected(converted);
+  await writeCandidatePreviews(selected);
+  let visualResult = await runVisualSelection(selected, usingFaviconFallback);
+  timings.visionQueueWaitMs = visualResult.queueWaitMs;
+  timings.visionExecutionMs = visualResult.executionMs;
+  usage.vision = addTokenUsage(usage.vision, visualResult.usage);
+  const acceptedRank = (): number | null => {
+    const selection = visualResult.selection;
+    if (
+      !selection ||
+      selection.candidateIndex === null ||
+      selection.confidence < options.aiThreshold
+    )
+      return null;
+    const assessment = selection.assessments.find(
+      (item) => item.index === selection.candidateIndex,
+    );
+    return isAcceptableAiAssessment(
+      selected[selection.candidateIndex - 1],
+      assessment,
+      usingFaviconFallback,
+    )
       ? selection.candidateIndex
       : null;
+  };
+  let aiAcceptedRank = acceptedRank();
+
+  // Do not let a favicon compete with normal page branding. If the primary
+  // visual pass had only weak assets and no plausible match, give the site's
+  // best favicon a dedicated second-pass evaluation instead. In particular,
+  // never replace a normal header logo merely because the model was hesitant.
+  const primaryHasIdentityCandidate = selected.some(
+    (candidate) =>
+      candidate.candidate.qualification !== "fallback" &&
+      !isClearlyUiCandidate(candidate.candidate),
+  );
+  if (
+    selector &&
+    visualResult.selection &&
+    aiAcceptedRank === null &&
+    !usingFaviconFallback &&
+    !primaryHasIdentityCandidate &&
+    visualResult.selection.candidateIndex === null &&
+    faviconInventory.length > 0
+  ) {
+    useFaviconFallback();
+    const fallbackConversionStartedAt = Date.now();
+    const faviconConverted = await convertCandidates(discoveryList);
+    timings.conversionMs += Date.now() - fallbackConversionStartedAt;
+    if (faviconConverted.length > 0) {
+      selected = prepareSelected(faviconConverted);
+      await writeCandidatePreviews(selected);
+      visualResult = await runVisualSelection(selected, true);
+      timings.visionQueueWaitMs += visualResult.queueWaitMs;
+      timings.visionExecutionMs += visualResult.executionMs;
+      usage.vision = addTokenUsage(usage.vision, visualResult.usage);
+      aiAcceptedRank = acceptedRank();
+    }
+  }
+  const selection = visualResult.selection;
+  const aiStatus = visualResult.status;
+  const aiError = visualResult.error;
   const rows: ReviewRow[] = [];
   for (const [index, candidate] of selected.entries()) {
     const rank = index + 1;
@@ -2723,6 +2979,38 @@ function isAutoSelected(row: ReviewRow): boolean {
   return row.auto_selected.trim().toLowerCase() === "true";
 }
 
+type SchoolReviewOutcome =
+  | "approved"
+  | "not_approved"
+  | "no_match"
+  | "no_candidate"
+  | "error";
+
+function schoolReviewOutcome(rows: ReviewRow[]): {
+  kind: SchoolReviewOutcome;
+  label: string;
+} {
+  const approved = rows.find((row) => isAutoSelected(row));
+  if (approved)
+    return {
+      kind: "approved",
+      label: `approved Candidate ${approved.candidate_rank}${approved.ai_kind ? ` (${approved.ai_kind})` : ""}`,
+    };
+  const first = rows[0];
+  if (!first || first.status === "error" || first.ai_status === "error")
+    return { kind: "error", label: "evaluation error" };
+  if (first.status === "no_candidate" || first.status === "no_candidates")
+    return { kind: "no_candidate", label: "no candidate assets found" };
+  if (first.ai_status === "no_match")
+    return { kind: "no_match", label: "no plausible logo match" };
+  if (first.ai_choice && first.ai_choice !== "none")
+    return {
+      kind: "not_approved",
+      label: `AI chose Candidate ${first.ai_choice}, not approved (${first.ai_status})`,
+    };
+  return { kind: "not_approved", label: "no approved logo selection" };
+}
+
 async function writeReviewArtifacts(rows: ReviewRow[]): Promise<void> {
   const compactRows = rows.map((row) =>
     [
@@ -2751,14 +3039,34 @@ async function writeReviewArtifacts(rows: ReviewRow[]): Promise<void> {
       ...(byInstitution.get(row.institution_id) ?? []),
       row,
     ]);
+  const schoolGroups = [...byInstitution.values()];
+  const outcomes = schoolGroups.map((group) => schoolReviewOutcome(group));
+  const approvedSchools = outcomes.filter(
+    (outcome) => outcome.kind === "approved",
+  ).length;
+  const unresolvedSchools = schoolGroups.length - approvedSchools;
+  const unresolvedByStatus = outcomes.reduce(
+    (counts, group) => {
+      if (group.kind === "approved") return counts;
+      if (group.kind === "no_match") counts.noMatch += 1;
+      else if (group.kind === "no_candidate") counts.noCandidate += 1;
+      else if (group.kind === "error") counts.error += 1;
+      else counts.notApproved += 1;
+      return counts;
+    },
+    { noMatch: 0, noCandidate: 0, notApproved: 0, error: 0 },
+  );
   const cards = [...byInstitution.values()]
     .map((group) => {
       const first = group[0];
-      const schoolDecision =
+      const aiRan =
         first.ai_status &&
         first.ai_status !== "disabled" &&
-        first.ai_status !== "not_run"
-          ? `<p class="school-decision">AI choice: <strong>${escapeHtml(first.ai_choice || "none")}</strong> · confidence ${escapeHtml(first.ai_confidence || "—")} · ${escapeHtml(first.ai_status)}${first.ai_reason ? ` — ${escapeHtml(first.ai_reason)}` : ""}</p>`
+        first.ai_status !== "not_run";
+      const autoApproved = group.some((row) => isAutoSelected(row));
+      const schoolDecision =
+        aiRan
+          ? `<p class="school-decision"><strong>${first.ai_choice && first.ai_choice !== "none" ? `AI chose Candidate ${escapeHtml(first.ai_choice)}` : "AI chose no candidate"}</strong>${first.ai_choice && first.ai_choice !== "none" ? ` · <span class="decision-outcome ${autoApproved ? "approved" : "not-approved"}">${autoApproved ? "Approved for automatic use" : `Not approved for automatic use (${escapeHtml(first.ai_status)})`}</span>` : ""} · confidence ${escapeHtml(first.ai_confidence || "—")}${first.ai_reason ? ` — ${escapeHtml(first.ai_reason)}` : ""}</p>`
           : "";
       const candidates = group
         .map((row) => {
@@ -2769,9 +3077,16 @@ async function writeReviewArtifacts(rows: ReviewRow[]): Promise<void> {
           const candidateLink = row.candidate_url
             ? `<a href="${escapeHtml(row.candidate_url)}" target="_blank" rel="noreferrer">Open candidate source</a>`
             : "";
-          const selected = isAutoSelected(row)
-            ? `<span class="selected">AI selected</span>`
-            : "";
+          const aiChoice =
+            aiRan &&
+            row.ai_choice !== "none" &&
+            row.ai_choice === row.candidate_rank;
+          const autoSelected = isAutoSelected(row);
+          const selectionState = aiChoice
+            ? `<div class="choice-banner ${autoSelected ? "approved" : "not-approved"}"><strong>AI CHOSE THIS CANDIDATE</strong><span>${autoSelected ? "Approved for automatic use" : `Not approved: ${escapeHtml(row.ai_status)}`}</span></div>`
+            : aiRan
+              ? `<div class="choice-banner not-chosen">Not chosen by AI</div>`
+              : "";
           const score = row.score
             ? `<span>Score ${escapeHtml(row.score)}</span>`
             : "";
@@ -2781,9 +3096,10 @@ async function writeReviewArtifacts(rows: ReviewRow[]): Promise<void> {
           const error = row.error
             ? `<p class="error">${escapeHtml(row.error)}</p>`
             : "";
-          return `<article class="candidate">
+          return `<article class="candidate${aiChoice ? " ai-choice" : ""}${aiChoice && autoSelected ? " approved" : ""}${aiChoice && !autoSelected ? " not-approved" : ""}">
+  ${selectionState}
   ${image}
-  <div class="candidate-meta"><strong>Candidate ${escapeHtml(row.candidate_rank || "—")}</strong>${selected}${score}${aiAssessment}${candidateLink}</div>
+  <div class="candidate-meta"><strong>Candidate ${escapeHtml(row.candidate_rank || "—")}</strong>${score}${aiAssessment}${candidateLink}</div>
   ${error}
 </article>`;
         })
@@ -2798,8 +3114,8 @@ async function writeReviewArtifacts(rows: ReviewRow[]): Promise<void> {
   const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Logo review</title><style>
-body{margin:0;background:#f4f6f8;color:#1d2733;font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif}.page{max-width:1440px;margin:auto;padding:28px}h1{margin:0 0 6px}p{color:#526170}.school{background:#fff;border:1px solid #dce3ea;border-radius:12px;padding:18px;margin:16px 0;box-shadow:0 1px 2px #1018280d}.school header{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}.school h2{font-size:18px;margin:0}.school header span{color:#596779}.school a{color:#0a63bd}.school-decision{margin:10px 0 0;color:#374151}.candidates{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;margin-top:14px}.candidate{border:1px solid #e1e7ed;border-radius:8px;padding:12px;min-width:0}.candidate img,.missing-image{display:block;width:100%;height:180px;object-fit:contain;background-color:#263548;background-image:linear-gradient(45deg,#314257 25%,transparent 25%),linear-gradient(-45deg,#314257 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#314257 75%),linear-gradient(-45deg,transparent 75%,#314257 75%);background-size:20px 20px;background-position:0 0,0 10px,10px -10px,-10px 0;border-radius:5px}.missing-image{display:grid;place-items:center;color:#d5dee8}.candidate-meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:9px}.candidate-meta a{margin-left:auto}.selected{background:#d9f5e5;color:#0d6b35;border-radius:999px;padding:2px 8px;font-size:12px}.ai-decision{background:#e8efff;color:#244a9d;border-radius:999px;padding:2px 8px;font-size:12px}.error{color:#a22626;margin:9px 0 0}.footer{margin-top:20px;color:#637281;font-size:12px}</style></head>
-<body><main class="page"><h1>Logo review</h1><p>${rows.length} evaluation row${rows.length === 1 ? "" : "s"}. Images are loaded locally from the <code>previews</code> folder.</p>${cards}<p class="footer">Generated by scripts/logos/scrape-website-logos.ts</p></main></body></html>`;
+body{margin:0;background:#f4f6f8;color:#1d2733;font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif}.page{max-width:1440px;margin:auto;padding:28px}h1{margin:0 0 6px}p{color:#526170}.summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:12px;margin:18px 0}.summary-card{background:#fff;border:1px solid #dce3ea;border-radius:10px;padding:13px}.summary-card strong{display:block;font-size:25px;line-height:1.15;margin-bottom:3px}.summary-card.approved{border-color:#8ed2ad;background:#f2fcf6}.summary-card.unresolved{border-color:#f0ca7a;background:#fffaf0}.summary-card small{color:#596779}.school{background:#fff;border:1px solid #dce3ea;border-radius:12px;padding:18px;margin:16px 0;box-shadow:0 1px 2px #1018280d}.school header{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}.school h2{font-size:18px;margin:0}.school header span{color:#596779}.school a{color:#0a63bd}.school-decision{margin:10px 0 0;color:#374151}.decision-outcome{border-radius:999px;padding:2px 8px;font-size:12px}.decision-outcome.approved{background:#d9f5e5;color:#0d6b35}.decision-outcome.not-approved{background:#fff0c2;color:#8a5600}.candidates{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;margin-top:14px}.candidate{border:1px solid #e1e7ed;border-radius:8px;padding:12px;min-width:0}.candidate.ai-choice{border-width:3px;padding:10px;box-shadow:0 0 0 3px #0a63bd1a}.candidate.ai-choice.approved{border-color:#14804a}.candidate.ai-choice.not-approved{border-color:#c77f00}.choice-banner{display:flex;justify-content:space-between;gap:8px;align-items:center;margin:-2px -2px 10px;padding:5px 8px;border-radius:4px;font-size:12px}.choice-banner.approved{background:#d9f5e5;color:#0d6b35}.choice-banner.not-approved{background:#fff0c2;color:#7a4d00}.choice-banner.not-chosen{background:#f1f4f7;color:#627083;font-size:11px}.candidate img,.missing-image{display:block;width:100%;height:180px;object-fit:contain;background-color:#263548;background-image:linear-gradient(45deg,#314257 25%,transparent 25%),linear-gradient(-45deg,#314257 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#314257 75%),linear-gradient(-45deg,transparent 75%,#314257 75%);background-size:20px 20px;background-position:0 0,0 10px,10px -10px,-10px 0;border-radius:5px}.missing-image{display:grid;place-items:center;color:#d5dee8}.candidate-meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:9px}.candidate-meta a{margin-left:auto}.ai-decision{background:#e8efff;color:#244a9d;border-radius:999px;padding:2px 8px;font-size:12px}.error{color:#a22626;margin:9px 0 0}.footer{margin-top:20px;color:#637281;font-size:12px}</style></head>
+<body><main class="page"><h1>Logo review</h1><p>${rows.length} evaluation row${rows.length === 1 ? "" : "s"}. Images are loaded locally from the <code>previews</code> folder.</p><section class="summary" aria-label="Review summary"><div class="summary-card"><strong>${schoolGroups.length}</strong><small>Schools evaluated</small></div><div class="summary-card approved"><strong>${approvedSchools}</strong><small>Approved logo selections</small></div><div class="summary-card unresolved"><strong>${unresolvedSchools}</strong><small>No approved logo selection</small></div><div class="summary-card"><strong>${unresolvedByStatus.noMatch}</strong><small>No plausible match</small></div><div class="summary-card"><strong>${unresolvedByStatus.noCandidate}</strong><small>No candidate assets</small></div><div class="summary-card"><strong>${unresolvedByStatus.notApproved}</strong><small>AI choice not approved</small></div><div class="summary-card"><strong>${unresolvedByStatus.error}</strong><small>Evaluation errors</small></div></section>${cards}<p class="footer">Generated by scripts/logos/scrape-website-logos.ts</p></main></body></html>`;
   await writeFile(REVIEW_HTML, html, "utf8");
   try {
     await writeFile(
@@ -2845,13 +3161,13 @@ async function writeRetrievalArtifacts(
           return `<tr><td>${escapeHtml(row.inventory_index)}</td><td>${escapeHtml(row.batch_number || "—")}</td><td>${escapeHtml(row.batch_rank || "—")}</td><td>${escapeHtml(row.final_rank || "—")}</td><td><span class="status ${escapeHtml(row.status)}">${escapeHtml(row.status)}</span></td><td>${escapeHtml(row.page_region || "—")}</td><td>${escapeHtml(row.source)}</td><td>${asset}</td><td>${source}</td><td><code>${escapeHtml(row.metadata || "—")}</code></td><td><code>${escapeHtml(row.ancestry || "—")}</code></td><td>${escapeHtml(row.error || "")}</td></tr>`;
         })
         .join("\n");
-      return `<section class="school"><header><h2>${escapeHtml(first.institution_name)}</h2><span>${escapeHtml(first.category)}</span><span>seed ${escapeHtml(first.run_seed || "legacy")}</span><a href="${escapeHtml(first.website)}" target="_blank" rel="noreferrer">Open school website</a></header><p>${group.length} discovery/audit row${group.length === 1 ? "" : "s"}. <strong>selected_for_visual</strong> rows were handed off by text ranking; <strong>collapsed_responsive_variant</strong> and <strong>filtered_inline_svg</strong> rows document assets intentionally excluded before ranking.</p><div class="scroll"><table><thead><tr><th>Inventory</th><th>Batch</th><th>Batch rank</th><th>Final rank</th><th>Text status</th><th>Region</th><th>Discovery source</th><th>Asset</th><th>Page</th><th>Element metadata</th><th>Semantic ancestry</th><th>Error</th></tr></thead><tbody>${tableRows}</tbody></table></div></section>`;
+      return `<section class="school"><header><h2>${escapeHtml(first.institution_name)}</h2><span>${escapeHtml(first.category)}</span><span>seed ${escapeHtml(first.run_seed || "legacy")}</span><a href="${escapeHtml(first.website)}" target="_blank" rel="noreferrer">Open school website</a></header><p>${group.length} discovery/audit row${group.length === 1 ? "" : "s"}. <strong>selected_for_visual</strong> rows were handed off by text ranking; <strong>selected_for_visual_exploration</strong> rows are a small safety lane for weakly-labelled header identity marks; <strong>collapsed_responsive_variant</strong> and <strong>filtered_inline_svg</strong> rows document assets intentionally excluded before ranking.</p><div class="scroll"><table><thead><tr><th>Inventory</th><th>Batch</th><th>Batch rank</th><th>Final rank</th><th>Text status</th><th>Region</th><th>Discovery source</th><th>Asset</th><th>Page</th><th>Element metadata</th><th>Semantic ancestry</th><th>Error</th></tr></thead><tbody>${tableRows}</tbody></table></div></section>`;
     })
     .join("\n");
   const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Logo text retrieval audit</title><style>
-body{margin:0;background:#f4f6f8;color:#1d2733;font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif}.page{max-width:1800px;margin:auto;padding:28px}h1{margin:0 0 6px}p{color:#526170}.school{background:#fff;border:1px solid #dce3ea;border-radius:12px;padding:18px;margin:16px 0;box-shadow:0 1px 2px #1018280d}.school header{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}.school h2{font-size:18px;margin:0}.school header span{color:#596779}.school a{color:#0a63bd}.scroll{overflow:auto;border:1px solid #e1e7ed;border-radius:8px}table{width:100%;border-collapse:collapse;min-width:1500px}th,td{padding:9px 10px;border-bottom:1px solid #e7ecf1;text-align:left;vertical-align:top}th{position:sticky;top:0;background:#f8fafc;font-size:12px;white-space:nowrap}tr:last-child td{border-bottom:0}code{display:block;max-width:420px;white-space:normal;overflow-wrap:anywhere;font:12px/1.4 ui-monospace,SFMono-Regular,Consolas,monospace;color:#344054}.status{display:inline-block;border-radius:999px;padding:2px 7px;background:#eef2f6;color:#455468;font-size:12px;white-space:nowrap}.status.shortlisted_by_text{background:#e8efff;color:#244a9d}.status.selected_for_visual{background:#d9f5e5;color:#0d6b35}.status.selected_as_favicon_fallback{background:#fff0c2;color:#8a5600}.status.collapsed_responsive_variant{background:#f1eaff;color:#5c3b9e}.status.filtered_inline_svg{background:#fff0c2;color:#8a5600}.status.text_ranking_error{background:#fee4e2;color:#b42318}.footer{margin-top:20px;color:#637281;font-size:12px}</style></head>
+body{margin:0;background:#f4f6f8;color:#1d2733;font:14px/1.45 system-ui,-apple-system,Segoe UI,sans-serif}.page{max-width:1800px;margin:auto;padding:28px}h1{margin:0 0 6px}p{color:#526170}.school{background:#fff;border:1px solid #dce3ea;border-radius:12px;padding:18px;margin:16px 0;box-shadow:0 1px 2px #1018280d}.school header{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}.school h2{font-size:18px;margin:0}.school header span{color:#596779}.school a{color:#0a63bd}.scroll{overflow:auto;border:1px solid #e1e7ed;border-radius:8px}table{width:100%;border-collapse:collapse;min-width:1500px}th,td{padding:9px 10px;border-bottom:1px solid #e7ecf1;text-align:left;vertical-align:top}th{position:sticky;top:0;background:#f8fafc;font-size:12px;white-space:nowrap}tr:last-child td{border-bottom:0}code{display:block;max-width:420px;white-space:normal;overflow-wrap:anywhere;font:12px/1.4 ui-monospace,SFMono-Regular,Consolas,monospace;color:#344054}.status{display:inline-block;border-radius:999px;padding:2px 7px;background:#eef2f6;color:#455468;font-size:12px;white-space:nowrap}.status.shortlisted_by_text{background:#e8efff;color:#244a9d}.status.selected_for_visual{background:#d9f5e5;color:#0d6b35}.status.selected_for_visual_exploration{background:#f1eaff;color:#5c3b9e}.status.selected_as_favicon_fallback{background:#fff0c2;color:#8a5600}.status.collapsed_responsive_variant{background:#f1eaff;color:#5c3b9e}.status.filtered_inline_svg{background:#fff0c2;color:#8a5600}.status.text_ranking_error{background:#fee4e2;color:#b42318}.footer{margin-top:20px;color:#637281;font-size:12px}</style></head>
 <body><main class="page"><h1>Logo text retrieval audit</h1><p>${rows.length} raw DOM candidate${rows.length === 1 ? "" : "s"}. This is the first-stage text-only ranking audit; no image judgment is represented here.</p>${schools}<p class="footer">Generated by scripts/logos/scrape-website-logos.ts</p></main></body></html>`;
   await writeFile(RETRIEVAL_HTML, html, "utf8");
 }
@@ -2891,9 +3207,20 @@ function formatSeconds(milliseconds: number): string {
   return `${(milliseconds / 1_000).toFixed(2)}s`;
 }
 
+function formatTokenUsage(usage: LogoTokenUsage): string {
+  const cached = usage.cachedInputTokens
+    ? `, ${usage.cachedInputTokens} cached`
+    : "";
+  return `${usage.calls} call${usage.calls === 1 ? "" : "s"}, ${usage.inputTokens} input, ${usage.outputTokens} output${cached}`;
+}
+
 async function main(): Promise<void> {
   const options = parseOptions(process.argv.slice(2));
-  configureOutputDirectory(options.aiProvider, options.aiModel);
+  configureOutputDirectory(
+    options.aiProvider,
+    options.aiModel,
+    options.aiPromptMode,
+  );
   if (options.aiProvider === "openai") await loadRepositoryEnv();
   if (options.resetReview) {
     await resetReview(options);
@@ -2919,6 +3246,7 @@ async function main(): Promise<void> {
           apiKey: process.env.OPENAI_API_KEY,
           model: options.aiModel,
           responseDetail: options.aiResponseDetail,
+          promptMode: options.aiPromptMode,
         })
       : new OllamaLogoSelector({
           baseUrl: options.ollamaUrl,
@@ -2930,7 +3258,7 @@ async function main(): Promise<void> {
     await selector.assertAvailable();
     console.log(
       options.aiProvider === "openai"
-        ? `AI selector: OpenAI ${options.aiModel} (threshold ${options.aiThreshold}, response ${options.aiResponseDetail}, concurrency ${options.aiConcurrency})`
+        ? `AI selector: OpenAI ${options.aiModel} (prompt ${options.aiPromptMode}, threshold ${options.aiThreshold}, response ${options.aiResponseDetail}, concurrency ${options.aiConcurrency})`
         : `AI selector: ${options.aiModel} at ${options.ollamaUrl} (threshold ${options.aiThreshold}, response ${options.aiResponseDetail}, concurrency ${options.aiConcurrency})`,
     );
   } else {
@@ -2950,12 +3278,11 @@ async function main(): Promise<void> {
   console.log("Website logo evaluation");
   console.log(`Seed: ${options.seed}`);
   console.log(`Schools selected: ${institutions.length}`);
-  console.log(`Manifest: ${MANIFEST_CSV}`);
-  console.log(`Review CSV: ${REVIEW_CSV}`);
-  console.log(`Visual review: ${REVIEW_HTML}`);
-  console.log(`Text retrieval CSV: ${RETRIEVAL_CSV}`);
-  console.log(`Text retrieval audit: ${RETRIEVAL_HTML}`);
-  console.log(`Preview directory: ${PREVIEW_DIR}`);
+  console.log("Output files:");
+  console.log(`  Visual review: ${REVIEW_HTML}`);
+  console.log(`  Review CSV: ${REVIEW_CSV}`);
+  console.log(`  Retrieval audit: ${RETRIEVAL_HTML}`);
+  console.log(`  Manifest: ${MANIFEST_CSV}`);
   if (options.apply)
     console.log(
       "Apply mode: accepted AI selections will be uploaded to remote R2 and recorded in remote D1.",
@@ -2976,9 +3303,17 @@ async function main(): Promise<void> {
       );
       completed += 1;
       const timing = result.timings;
+      const outcome = schoolReviewOutcome(result.reviewRows);
       console.log(
-        `Evaluated ${completed}/${institutions.length}: ${institution.name} [discovery ${formatSeconds(timing.discoveryMs)} | text queue ${formatSeconds(timing.textQueueWaitMs)} + run ${formatSeconds(timing.textExecutionMs)} | conversion ${formatSeconds(timing.conversionMs)} | vision queue ${formatSeconds(timing.visionQueueWaitMs)} + run ${formatSeconds(timing.visionExecutionMs)} | total ${formatSeconds(timing.totalMs)}]`,
+        `[${completed}/${institutions.length}] ${institution.name} — ${outcome.label}`,
       );
+      console.log(
+        `  Time: discovery ${formatSeconds(timing.discoveryMs)} | text ${formatSeconds(timing.textQueueWaitMs)} queue + ${formatSeconds(timing.textExecutionMs)} run | conversion ${formatSeconds(timing.conversionMs)} | vision ${formatSeconds(timing.visionQueueWaitMs)} queue + ${formatSeconds(timing.visionExecutionMs)} run | total ${formatSeconds(timing.totalMs)}`,
+      );
+      if (options.aiProvider === "openai")
+        console.log(
+          `  OpenAI tokens: text ${formatTokenUsage(result.usage.text)} | vision ${formatTokenUsage(result.usage.vision)}`,
+        );
       return result;
     },
   );
@@ -2988,14 +3323,27 @@ async function main(): Promise<void> {
   await writeRetrievalArtifacts([...existingRetrievalRows, ...retrievalRows]);
   if (!options.apply) await writeReviewArtifacts([...existingRows, ...rows]);
 
-  const statusCounts = new Map<string, number>();
-  for (const row of rows)
-    statusCounts.set(row.status, (statusCounts.get(row.status) ?? 0) + 1);
-  console.log("Summary");
-  for (const [status, count] of [...statusCounts.entries()].sort(
-    ([left], [right]) => left.localeCompare(right),
-  ))
-    console.log(`  ${status}: ${count}`);
+  const outcomes = batches.map((result) => schoolReviewOutcome(result.reviewRows));
+  const outcomeCounts = outcomes.reduce(
+    (counts, outcome) => {
+      counts[outcome.kind] += 1;
+      return counts;
+    },
+    {
+      approved: 0,
+      not_approved: 0,
+      no_match: 0,
+      no_candidate: 0,
+      error: 0,
+    } satisfies Record<SchoolReviewOutcome, number>,
+  );
+  console.log("\nResults");
+  console.log(`  Approved logo selections: ${outcomeCounts.approved}/${institutions.length}`);
+  console.log(`  No approved selection: ${institutions.length - outcomeCounts.approved}`);
+  console.log(`    No plausible match: ${outcomeCounts.no_match}`);
+  console.log(`    No candidate assets: ${outcomeCounts.no_candidate}`);
+  console.log(`    AI choice not approved: ${outcomeCounts.not_approved}`);
+  console.log(`    Evaluation errors: ${outcomeCounts.error}`);
   const timingTotals = batches.reduce(
     (total, result) => ({
       discoveryMs: total.discoveryMs + result.timings.discoveryMs,
@@ -3021,6 +3369,25 @@ async function main(): Promise<void> {
   console.log(
     `Timing totals (sum across schools): discovery ${formatSeconds(timingTotals.discoveryMs)} | text queue ${formatSeconds(timingTotals.textQueueWaitMs)} + run ${formatSeconds(timingTotals.textExecutionMs)} | conversion ${formatSeconds(timingTotals.conversionMs)} | vision queue ${formatSeconds(timingTotals.visionQueueWaitMs)} + run ${formatSeconds(timingTotals.visionExecutionMs)} | total ${formatSeconds(timingTotals.totalMs)}`,
   );
+  if (options.aiProvider === "openai") {
+    const usageTotals = batches.reduce(
+      (total, result) => ({
+        text: addTokenUsage(total.text, result.usage.text),
+        vision: addTokenUsage(total.vision, result.usage.vision),
+      }),
+      { text: emptyTokenUsage(), vision: emptyTokenUsage() },
+    );
+    const totalInput =
+      usageTotals.text.inputTokens + usageTotals.vision.inputTokens;
+    const totalOutput =
+      usageTotals.text.outputTokens + usageTotals.vision.outputTokens;
+    const totalCached =
+      usageTotals.text.cachedInputTokens + usageTotals.vision.cachedInputTokens;
+    const cacheRate = totalInput > 0 ? (totalCached / totalInput) * 100 : 0;
+    console.log(
+      `OpenAI token totals: text ${formatTokenUsage(usageTotals.text)} | vision ${formatTokenUsage(usageTotals.vision)} | combined ${totalInput} input, ${totalOutput} output, ${totalCached} cached (${cacheRate.toFixed(1)}% input cache rate)`,
+    );
+  }
   if (options.apply) {
     const result = await applyAcceptedSelections(rows);
     console.log(

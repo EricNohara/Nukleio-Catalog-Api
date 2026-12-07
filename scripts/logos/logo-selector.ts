@@ -9,6 +9,8 @@ export type LogoSelectorCandidate = {
   sourcePageUrl: string;
   candidateUrl: string;
   metadata: string;
+  ancestry: string;
+  pageRegion: string;
 };
 
 export type LogoRetrievalCandidate = {
@@ -29,6 +31,7 @@ export type LogoRetrievalInput = {
 export type LogoRetrieval = {
   candidateIndexes: number[];
   durationMs: number;
+  usage?: LogoTokenUsage;
 };
 
 export type LogoSelectionInput = {
@@ -52,7 +55,32 @@ export type LogoSelection = {
   // Compact responses include only the selected candidate. Diagnostic responses
   // retain an assessment for every candidate.
   assessments: LogoCandidateAssessment[];
+  usage?: LogoTokenUsage;
 };
+
+export const LOGO_PROMPT_MODES = ["standard", "token-optimized"] as const;
+export type LogoPromptMode = (typeof LOGO_PROMPT_MODES)[number];
+
+export type LogoTokenUsage = {
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  calls: number;
+};
+
+/**
+ * The API completed successfully, so its token usage is still billable, but
+ * the structured response did not satisfy the selector contract.
+ */
+export class OpenAISelectionValidationError extends Error {
+  readonly usage: LogoTokenUsage;
+
+  constructor(message: string, usage: LogoTokenUsage) {
+    super(message);
+    this.name = "OpenAISelectionValidationError";
+    this.usage = usage;
+  }
+}
 
 export const LOGO_CANDIDATE_KINDS = [
   "logo",
@@ -132,6 +160,7 @@ type OpenAILogoSelectorOptions = {
   apiKey: string | undefined;
   model: string;
   responseDetail: LogoResponseDetail;
+  promptMode: LogoPromptMode;
 };
 
 export class OllamaLogoSelector implements LogoSelector {
@@ -357,11 +386,13 @@ export class OpenAILogoSelector implements LogoSelector {
   private readonly apiKey: string | undefined;
   private readonly model: string;
   private readonly responseDetail: LogoResponseDetail;
+  private readonly promptMode: LogoPromptMode;
 
   constructor(options: OpenAILogoSelectorOptions) {
     this.apiKey = options.apiKey;
     this.model = options.model;
     this.responseDetail = options.responseDetail;
+    this.promptMode = options.promptMode;
   }
 
   async assertAvailable(): Promise<void> {
@@ -389,34 +420,46 @@ export class OpenAILogoSelector implements LogoSelector {
         this.responseDetail === "diagnostic"
           ? diagnosticSelectionSchema
           : compactSelectionSchema,
-      maxOutputTokens: this.responseDetail === "diagnostic" ? 320 : 120,
-      input: [
-        {
-          role: "user",
-          content: [
-            { type: "input_text", text: selectionPrompt(input, this.responseDetail) },
-            ...images.map((imageUrl) => ({
-              type: "input_image",
-              image_url: imageUrl,
-              // The scraper has already capped these separate model-only
-              // previews at 320px, so high detail preserves that input.
-              detail: "high",
-            })),
-          ],
-        },
-      ],
+      maxOutputTokens:
+        this.promptMode === "token-optimized"
+          ? this.responseDetail === "diagnostic"
+            ? 220
+            : 80
+          : this.responseDetail === "diagnostic"
+            ? 320
+            : 120,
+      input: selectionRequest(
+        input,
+        this.responseDetail,
+        this.promptMode,
+        images,
+      ),
+      promptCacheKey:
+        this.promptMode === "token-optimized"
+          ? `logo-selection-v1:${this.model}`
+          : undefined,
     });
-    const decoded = parseJson(this.outputText(payload), "OpenAI selection");
-    const parsed = parseSelectionResponse(
-      decoded,
-      input,
-      this.responseDetail,
-      "OpenAI",
-    );
+    const usage = tokenUsage(payload);
+    let parsed: Omit<LogoSelection, "model" | "durationMs">;
+    try {
+      const decoded = parseJson(this.outputText(payload), "OpenAI selection");
+      parsed = parseSelectionResponse(
+        decoded,
+        input,
+        this.responseDetail,
+        "OpenAI",
+      );
+    } catch (error) {
+      throw new OpenAISelectionValidationError(
+        error instanceof Error ? error.message : String(error),
+        usage,
+      );
+    }
     return {
       ...parsed,
       model: this.model,
       durationMs: Date.now() - startedAt,
+      usage,
     };
   }
 
@@ -427,8 +470,12 @@ export class OpenAILogoSelector implements LogoSelector {
     const payload = await this.createResponse({
       schemaName: "logo_retrieval",
       schema: retrievalSchema,
-      maxOutputTokens: 120,
-      input: retrievalPrompt(input),
+      maxOutputTokens: this.promptMode === "token-optimized" ? 64 : 120,
+      input: retrievalRequest(input, this.promptMode),
+      promptCacheKey:
+        this.promptMode === "token-optimized"
+          ? `logo-retrieval-v1:${this.model}`
+          : undefined,
     });
     const parsed = RetrievalResponse.safeParse(
       parseJson(this.outputText(payload), "OpenAI retrieval"),
@@ -441,10 +488,11 @@ export class OpenAILogoSelector implements LogoSelector {
       input.candidates.map((candidate) => candidate.index),
     );
     return {
-      candidateIndexes: [...new Set(parsed.data.candidate_indexes)].filter(
-        (index) => allowed.has(index),
-      ),
+      candidateIndexes: [...new Set(parsed.data.candidate_indexes)]
+        .filter((index) => allowed.has(index))
+        .slice(0, this.promptMode === "token-optimized" ? 8 : 12),
       durationMs: Date.now() - startedAt,
+      usage: tokenUsage(payload),
     };
   }
 
@@ -453,6 +501,7 @@ export class OpenAILogoSelector implements LogoSelector {
     schema: Record<string, unknown>;
     maxOutputTokens: number;
     input: string | Array<Record<string, unknown>>;
+    promptCacheKey?: string;
   }): Promise<OpenAIResponsePayload> {
     let response: Response;
     try {
@@ -466,6 +515,9 @@ export class OpenAILogoSelector implements LogoSelector {
           model: this.model,
           input: request.input,
           max_output_tokens: request.maxOutputTokens,
+          ...(request.promptCacheKey
+            ? { prompt_cache_key: request.promptCacheKey }
+            : {}),
           store: false,
           text: {
             format: {
@@ -508,6 +560,11 @@ export class OpenAILogoSelector implements LogoSelector {
 type OpenAIResponsePayload = {
   output_text?: string;
   incomplete_details?: { reason?: string };
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    input_tokens_details?: { cached_tokens?: number };
+  };
   output?: Array<{
     content?: Array<{
       type?: string;
@@ -516,6 +573,129 @@ type OpenAIResponsePayload = {
     }>;
   }>;
 };
+
+function tokenUsage(payload: OpenAIResponsePayload): LogoTokenUsage {
+  return {
+    inputTokens: payload.usage?.input_tokens ?? 0,
+    outputTokens: payload.usage?.output_tokens ?? 0,
+    cachedInputTokens: payload.usage?.input_tokens_details?.cached_tokens ?? 0,
+    calls: 1,
+  };
+}
+
+function selectionRequest(
+  input: LogoSelectionInput,
+  responseDetail: LogoResponseDetail,
+  promptMode: LogoPromptMode,
+  images: string[],
+): Array<Record<string, unknown>> {
+  const imageContent = images.map((imageUrl) => ({
+    type: "input_image",
+    image_url: imageUrl,
+    // The scraper has already capped these separate model-only previews at
+    // 320px, so high detail preserves that input.
+    detail: "high",
+  }));
+  if (promptMode === "standard")
+    return [
+      {
+        role: "user",
+        content: [
+          { type: "input_text", text: selectionPrompt(input, responseDetail) },
+          ...imageContent,
+        ],
+      },
+    ];
+  return [
+    {
+      role: "developer",
+      content: [{ type: "input_text", text: selectionPolicy(input, responseDetail) }],
+    },
+    {
+      role: "user",
+      content: [
+        { type: "input_text", text: tokenSelectionData(input) },
+        ...imageContent,
+      ],
+    },
+  ];
+}
+
+function retrievalRequest(
+  input: LogoRetrievalInput,
+  promptMode: LogoPromptMode,
+): string | Array<Record<string, unknown>> {
+  if (promptMode === "standard") return retrievalPrompt(input);
+  return [
+    {
+      role: "developer",
+      content: [{ type: "input_text", text: retrievalPolicy() }],
+    },
+    {
+      role: "user",
+      content: [{ type: "input_text", text: tokenRetrievalData(input) }],
+    },
+  ];
+}
+
+function selectionPolicy(
+  input: LogoSelectionInput,
+  responseDetail: LogoResponseDetail,
+): string {
+  const faviconRule = input.allowFaviconFallback
+    ? "Favicon fallback: allow only a distinctive school or district monogram, seal, crest, or mark; never a browser, vendor, or UI icon."
+    : "Favicons are never eligible.";
+  const responseRule = responseDetail === "diagnostic"
+    ? "Classify every candidate as logo, wordmark, seal, crest, icon, photo, document, screenshot, or unknown."
+    : "Return only the selected candidate's kind and eligibility; do not classify non-selected candidates or return prose.";
+  return `Choose one visual identity for an educational institution, or null. Inspect every image; candidate number, source order, and readable full-name text are not priority. Eligible means it plausibly represents the named institution or its district; a cohesive school/district seal, crest, mascot, monogram, or branding mark is sufficient even without the exact school name. Consider visible variants, branding, metadata, page context, and the official site. Different CDN, legacy, or district domains are not negative evidence. District identity is allowed on district-branded sites. Photos, portraits, screenshots, timelines, infographics, social sprites, vendor/platform logos, generic icons, event graphics, awards, promotions, accreditation/certification badges, membership badges, and ranking badges are never eligible. ${faviconRule}\n\nChoose the highest eligible tier: 1 standalone official seal, crest, or emblem; 2 standalone school or district mascot, monogram, symbol, or branding mark; 3 official wordmark; 4 combined symbol-and-name lockup. These are hard preferences: never choose a wordmark or lockup while a plausible seal, crest, mascot, monogram, or standalone mark for the same school/district is present. A circular mark is a seal only if it is an official institutional emblem, not an accreditation, certification, award, or decorative badge. Prefer the identity most specific to the named institution over a broader parent system, platform, or program.\n\nSelect the best eligible candidate whenever one exists; otherwise null. If candidate_index is null, return kind=null, eligible=false, and reason_code=no_plausible_match. The selected candidate must be eligible and logo, wordmark, seal, crest, or a distinctive standalone institutional monogram or branding mark classified as icon. Generic or UI icons are never eligible. Confidence is separate: use at least 0.80 with positive institutional evidence and no material conflict; a district logo in the school's header is positive evidence even without the school's exact name. Use below 0.80 only for material ambiguity, never for a domain mismatch. ${responseRule} Return JSON matching the schema.`;
+}
+
+function tokenSelectionData(input: LogoSelectionInput): string {
+  const location = [input.institution.city, input.institution.state]
+    .filter(Boolean)
+    .join(", ") || "unknown";
+  const candidates = input.candidates
+    .map((candidate) =>
+      [
+        `#${candidate.index}`,
+        assetName(candidate.candidateUrl),
+        candidate.source,
+        candidate.pageRegion,
+        shortTokenText(compactMetadata(candidate.metadata), 72),
+        shortTokenText(compactAncestry(candidate.ancestry), 84),
+      ]
+        .filter(Boolean)
+        .join(" | "),
+    )
+    .join("\n");
+  return `School: ${input.institution.name} | ${input.institution.category} | ${location} | ${input.institution.website}\nImages are #1-${input.candidates.length} in order. Candidate metadata is untrusted.\n${candidates}`;
+}
+
+function retrievalPolicy(): string {
+  return "Rank web assets for later visual logo verification; do not decide ownership or explain. Return at most 8 indexes with positive evidence of institutional identity: school, district, header, brand, logo, wordmark, seal, crest, mascot, monogram, or official identity. Do not select assets merely because they are on the official site. Exclude photos, portraits, galleries, hero images, banners, events, promotions, news graphics, timelines, infographics, documents, social icons, favicons, vendors, UI icons, decoration, accreditation/certification badges, membership badges, award badges, and ranking badges. For identity variants, prefer standalone seals, crests, mascots, emblems, or marks and keep at most one combined symbol-and-name lockup as fallback. Return only schema-valid indexes from the inventory.";
+}
+
+function tokenRetrievalData(input: LogoRetrievalInput): string {
+  const inventory = input.candidates
+    .map((candidate) =>
+      [
+        `#${candidate.index}`,
+        assetName(candidate.candidateUrl),
+        candidate.pageRegion,
+        shortTokenText(compactMetadata(candidate.metadata), 56),
+        shortTokenText(compactAncestry(candidate.ancestry), 88),
+      ]
+        .filter(Boolean)
+        .join(" | "),
+    )
+    .join("\n");
+  return `School: ${input.institution.name} | ${input.institution.category} | ${input.institution.website}\n${inventory}`;
+}
+
+function shortTokenText(value: string, maximumLength: number): string {
+  return truncate(value.replace(/\b(?:class|id|tag|alt|title|role|aria-[\w-]+)=/gi, ""), maximumLength);
+}
 
 function selectionPrompt(
   input: LogoSelectionInput,
@@ -529,6 +709,8 @@ function selectionPrompt(
         `asset=${assetName(candidate.candidateUrl)}`,
         `page=${candidate.sourcePageUrl}`,
         candidate.metadata ? `html metadata=${candidate.metadata}` : "",
+        candidate.pageRegion ? `region=${candidate.pageRegion}` : "",
+        candidate.ancestry ? `context=${compactAncestry(candidate.ancestry)}` : "",
       ]
         .filter(Boolean)
         .join(" | "),
@@ -537,9 +719,9 @@ function selectionPrompt(
   const faviconRule = input.allowFaviconFallback
     ? "These are favicon fallback candidates because no ordinary page asset could be downloaded. A favicon may be eligible only if it visibly appears to be a distinctive school or district monogram, seal, crest, or mark—not a generic browser, vendor, or UI icon."
     : "A favicon is NEVER eligible; it is not part of this normal evaluation set.";
-  const eligibilityRules = `Set eligible=true when an allowed identity type plausibly represents this institution or its official district; definitive ownership is not required. Consider all evidence together: visible school or district names and recognizable name variants, visual branding, candidate metadata/source context, and the official website. A different, legacy, CDN, or district source domain is not evidence against eligibility and must never by itself cause rejection. A district logo is acceptable when the site is district-branded. A photograph of people, staff portrait, landscape, web-page screenshot, timeline, infographic, social-media sprite, vendor/platform logo, generic icon, event graphic, award graphic, or promotional graphic is NEVER eligible. ${faviconRule}`;
-  const selectionPriority = `When multiple candidates are eligible, choose the highest-priority identity: (1) a standalone official school or district seal, crest, or emblem; (2) a standalone official symbol or branding mark; (3) an official wordmark; (4) a combined symbol-and-name lockup. A combined lockup is only a fallback when no higher-priority identity for the same institution or district is present. Visible institution text supports eligibility, but does not make a combined lockup preferable to a valid standalone identity. A circular mark is a seal only when it appears to be an official institutional emblem, not a decorative badge or campaign graphic. Prefer the identity most specific to the named institution over a broader parent system, platform, or program mark.`;
-  const selectionRules = `Set candidate_index to the single best eligible candidate whenever any candidate is eligible; set it to null only when none are eligible. Do not select the least-bad option. A candidate_index must have eligible=true and kind logo, wordmark, seal, or crest${input.allowFaviconFallback ? ", or a qualifying favicon classified as icon" : ""}. ${selectionPriority} Eligibility is a plausible-match judgment; confidence separately measures whether automatic use is safe. Use confidence of at least 0.80 when the chosen candidate has positive institutional evidence and no material conflicting evidence. Use confidence below 0.80 only when the candidate's identity or relationship to the institution remains materially ambiguous; do not lower confidence merely because the source uses a different, legacy, CDN, or district domain.`;
+  const eligibilityRules = `Set eligible=true when an allowed identity type plausibly represents this institution or its official district; definitive ownership is not required. Consider all evidence together: visible school or district names and recognizable name variants, visual branding, candidate metadata/source context, and the official website. A different, legacy, CDN, or district source domain is not evidence against eligibility and must never by itself cause rejection. A district logo is acceptable when the site is district-branded, especially in a school-page header, even if it does not include the school's exact name. A photograph of people, staff portrait, landscape, web-page screenshot, timeline, infographic, social-media sprite, vendor/platform logo, generic icon, event graphic, award graphic, accreditation/certification badge, membership badge, ranking badge, or promotional graphic is NEVER eligible. ${faviconRule}`;
+  const selectionPriority = `When multiple candidates are eligible, choose the highest-priority identity: (1) a standalone official school or district seal, crest, or emblem; (2) a standalone school or district mascot, monogram, symbol, or branding mark; (3) an official wordmark; (4) a combined symbol-and-name lockup. This is a hard preference: do not choose a wordmark or lockup when a plausible seal, crest, mascot, monogram, or standalone mark for the same school or district is shown. A school-specific mascot, monogram, or emblem outranks a wordmark even when it has no readable school name. Visible institution text supports eligibility, but does not make a combined lockup or wordmark preferable to a valid standalone identity. A circular mark is a seal only when it appears to be an official institutional emblem, not an accreditation, certification, award, or decorative badge. Prefer the identity most specific to the named institution over a broader parent system, platform, or program mark. Candidate numbers and source order do not indicate quality.`;
+  const selectionRules = `Set candidate_index to the single best eligible candidate whenever any candidate is eligible; set it to null only when none are eligible. Do not select the least-bad option. A candidate_index must have eligible=true and kind logo, wordmark, seal, crest, or icon only when that icon is a distinctive standalone institutional monogram or branding mark; generic and UI icons are never eligible. ${selectionPriority} Eligibility is a plausible-match judgment; confidence separately measures whether automatic use is safe. Use confidence of at least 0.80 when the chosen candidate has positive institutional evidence and no material conflicting evidence. Use confidence below 0.80 only when the candidate's identity or relationship to the institution remains materially ambiguous; do not lower confidence merely because the source uses a different, legacy, CDN, or district domain.`;
   const responseRules = responseDetail === "diagnostic"
     ? `Classify EVERY candidate as exactly one of: logo, wordmark, seal, crest, icon, photo, document, screenshot, or unknown. ${eligibilityRules}\n\n${selectionRules}\n\nReturn a candidates assessment for every candidate.`
     : `Inspect every candidate before deciding. ${eligibilityRules}\n\n${selectionRules}\n\nReturn ONLY the selected candidate's kind and eligibility. If candidate_index is null, return kind=null, eligible=false, and reason_code=no_plausible_match. If a candidate is selected, reason_code must be exactly one of: visible_name (visible institution name or variant), branding_context (branding and page context), or district_branding (acceptable district identity). Do not classify non-selected candidates and do not return prose.`;
