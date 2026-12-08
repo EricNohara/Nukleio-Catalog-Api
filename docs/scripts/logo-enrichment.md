@@ -1,4 +1,34 @@
-# Logo enrichment with local AI
+# School logo enrichment
+
+## Manual review app
+
+From the repository root, run the following commands with Node.js 22 or later. Install dependencies once with `npm ci` if needed.
+
+```powershell
+npm run logos:review
+```
+
+Open [School logo review](http://127.0.0.1:4174). The queue reads colleges and high schools with an empty `logo_key` from the existing local `nukleio-catalog` D1 database. A fresh checkout needs the local D1 migrations and an imported catalog before it has schools to review. Run `npx wrangler d1 migrations apply nukleio-catalog --local` to create the local schema. The app uses Chromium, Edge, or Chrome for rendered graphics. Run `npx playwright-core install chromium` if you need to install one.
+
+- Each batch has up to 20 schools. The app collects the current and next batches in parallel and prepares the most likely previews as soon as the first page is available. After a selection or skip, the review advances in the order shown in the sidebar, even if the next school's images are still loading.
+- Review photos, CSS graphics, inline SVGs, icons, responsive image variants, and other discovered images in metadata order. The visible tiles stay in place while the crawler runs. **Show more images** adds the highest-ranked unseen images below them. The first scan visits up to 24 reachable pages within the school's site. **Scan more pages** continues through queued links in the same area. Pages that require a login, time out, or block the crawler can be reviewed manually.
+- Select a tile to save it or use **Preview** to inspect it first. **Theme** follows your system or can be set to Light or Dark. **Image background** automatically chooses a solid backdrop based on the contrast of each transparent logo. Use White or Charcoal to override it. The browser remembers both settings.
+- Use **Open website**, an editable logo search with **Copy** and **Search Google Images**, or paste, drag, or upload an image directly. Social profiles and records without a website are included for manual entry. **Skip — no logo** saves a lasting decision and removes the school from future batches. Select a reviewed school in the sidebar to change or clear its decision before publishing.
+- Use **Finish later** when an image is being edited. The school stays under **Waiting for image** across batches and app restarts, and you can publish the rest of the batch immediately. Open the school there and paste or upload the finished image. It moves to **Ready to publish** and goes out with the next batch you publish. **Publish ready logos** sends finished follow-ups independently once they’re outside the current batch.
+- **Publish batch** opens the next batch immediately. The publisher uploads selected logos as WebP using Sharp's default quality of 80, with a maximum of 1,200 pixels on the longest side. It records their R2 object keys in remote and local D1, matching records by `source` and `source_id`. An existing remote logo is preserved and its key is mirrored locally. The sidebar shows the current publishing step, queued and published counts, and a **Publish log** with recent results. The terminal also shows publishing activity. Use **Retry publishing** in the sidebar after a failure. Local choices and queued jobs are saved in `data/logos/manual-review/`. Keep that directory to retain prior skips and pending work. Keep the app running until uploads finish, or reopen it to resume queued jobs.
+
+### Cloudflare setup
+
+The app uses the D1 and R2 resources already in `wrangler.jsonc`. Browsing and collecting assets use local D1. Publishing requires a Wrangler session with write access to the remote D1 database and R2 bucket. Log in once and confirm the account if Wrangler is not already authenticated. [Wrangler login and account commands](https://developers.cloudflare.com/workers/wrangler/commands/general/)
+
+```powershell
+npx wrangler login
+npx wrangler whoami
+```
+
+The manual app runs without an OpenAI key or a local model.
+
+## AI scraper
 
 `scripts/logos/scrape-website-logos.ts` builds a broad inventory of image, SVG, CSS, and metadata assets from each school's official site. It records each asset's semantic DOM ancestry all the way to the document root, uses the selected AI provider to text-rank the inventory, converts the top ranked assets to compressed WebP previews, and asks a vision-language model to select one official institution or district logo—or decline them all.
 

@@ -14,20 +14,22 @@ export type RenderedBrandAsset = {
   height: number;
 };
 
+export async function launchChromium(): Promise<Browser> {
+  for (const channel of [undefined, "msedge", "chrome"]) {
+    try {
+      return await chromium.launch({ channel, headless: true, chromiumSandbox: true, timeout: 10_000 });
+    } catch {
+      // Try another installed browser when the bundled one is unavailable.
+    }
+  }
+  throw new Error("Rendered discovery needs Chromium, Microsoft Edge, or Google Chrome. Run npx playwright-core install chromium if necessary.");
+}
+
 export class RenderedBranding {
   private browser: Promise<Browser> | null = null;
 
   private launch(): Promise<Browser> {
-    return this.browser ??= (async () => {
-      for (const channel of [undefined, "msedge", "chrome"]) {
-        try {
-          return await chromium.launch({ channel, headless: true, chromiumSandbox: true, timeout: 10_000 });
-        } catch {
-          // Try another installed browser when the bundled one is unavailable.
-        }
-      }
-      throw new Error("Rendered discovery needs Chromium, Microsoft Edge, or Google Chrome. Run npx playwright-core install chromium if necessary.");
-    })();
+    return this.browser ??= launchChromium();
   }
 
   async discover(website: string, timeout: number): Promise<{ url: string; assets: RenderedBrandAsset[] }> {

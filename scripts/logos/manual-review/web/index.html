@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>School logo review · Nukleio Catalog</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="title" href="/">School logo review</a>
+    <div class="toolbar">
+      <label class="view-setting">Theme
+        <select id="theme">
+          <option value="system">System</option>
+          <option value="light">Light</option>
+          <option value="dark">Dark</option>
+        </select>
+      </label>
+      <button id="publish" class="primary" disabled>Publish batch</button>
+    </div>
+  </header>
+  <div class="layout">
+    <aside class="sidebar" aria-label="Batch queue">
+      <div class="queue-header">
+        <h2>Current batch</h2>
+        <span id="progress-text"></span>
+        <progress id="progress" value="0" max="1" aria-label="Batch review progress"></progress>
+      </div>
+      <section id="publishing-activity" class="publishing-activity" aria-label="Background publishing" hidden>
+        <p id="publish-status" role="status"></p>
+        <p id="publish-current" class="muted" hidden></p>
+        <details id="publish-activity-details">
+          <summary>Publish log</summary>
+          <ol id="publish-log"></ol>
+        </details>
+        <section id="failures" class="failures" hidden>
+          <details>
+            <summary id="failure-count"></summary>
+            <ul id="failure-list"></ul>
+          </details>
+          <button id="retry">Retry publishing</button>
+        </section>
+      </section>
+      <section id="waiting-section" class="follow-up" aria-labelledby="waiting-heading" hidden>
+        <h2 id="waiting-heading">Waiting for image</h2>
+        <nav id="waiting-queue" class="queue" aria-labelledby="waiting-heading"></nav>
+      </section>
+      <section id="ready-section" class="follow-up" aria-labelledby="ready-heading" hidden>
+        <h2 id="ready-heading">Ready to publish</h2>
+        <nav id="ready-queue" class="queue" aria-labelledby="ready-heading"></nav>
+        <button id="publish-ready" hidden>Publish ready logos</button>
+      </section>
+      <nav id="queue" class="queue" aria-label="Schools"></nav>
+      <div id="next-status" class="next-status"></div>
+    </aside>
+    <main id="workspace" aria-busy="false">
+      <p class="feedback error" id="error" role="alert" hidden></p>
+      <section id="placeholder" class="placeholder" aria-live="polite">Opening the review queue…</section>
+      <section id="school-panel" hidden>
+        <header class="school-header">
+          <div>
+            <div class="school-type" id="category"></div>
+            <h1 id="school-name" tabindex="-1"></h1>
+            <p class="muted" id="location"></p>
+          </div>
+          <div class="school-actions">
+            <button id="resume-batch" hidden>Resume batch</button>
+            <button id="finish-later" class="secondary">Finish later</button>
+            <button id="no-logo" class="secondary">Skip — no logo</button>
+          </div>
+        </header>
+        <div class="context">
+          <div class="website-row">
+            <a id="website" target="_blank" rel="noopener noreferrer"></a>
+            <span id="no-website" class="muted">No website on record</span>
+            <details id="record-details"><summary>School details</summary><dl id="school-details"></dl></details>
+          </div>
+          <div class="search-row">
+            <label for="search">Logo search</label>
+            <div class="search-controls">
+              <input id="search" type="text" spellcheck="false" autocomplete="off">
+              <button id="copy">Copy</button>
+              <a id="image-search" class="button" target="_blank" rel="noopener noreferrer">Search Google Images ↗</a>
+            </div>
+            <span id="copy-status" class="sr-only" aria-live="polite"></span>
+          </div>
+          <div id="drop-zone" class="drop-zone" tabindex="0" aria-label="Paste or drop an image">
+            <div><strong>Paste or drop an image</strong><span class="muted">Copy an image or its address and paste it here.</span></div>
+            <button id="upload-button">Upload image</button>
+            <input type="file" id="upload" accept="image/*,.ico,.svg" hidden>
+          </div>
+        </div>
+        <div id="decision" class="feedback decision" hidden>
+          <img id="selected-image" class="image-matte" alt="Selected logo" hidden>
+          <span id="decision-text"></span>
+          <button id="clear" class="secondary">Clear decision</button>
+        </div>
+        <section class="assets" aria-labelledby="assets-heading">
+          <div class="section-header">
+            <div><h2 id="assets-heading">Website images</h2><p class="muted" id="asset-status" aria-live="polite"></p></div>
+            <label class="view-setting">Image background
+              <select id="image-background">
+                <option value="auto">Auto</option>
+                <option value="light">White</option>
+                <option value="dark">Charcoal</option>
+              </select>
+            </label>
+          </div>
+          <div id="asset-grid" class="asset-grid"></div>
+          <p id="asset-notes" class="muted asset-notes" hidden></p>
+          <div class="asset-actions">
+            <button id="show-more" hidden>Show more images</button>
+            <button id="crawl-more" hidden>Scan more pages</button>
+          </div>
+        </section>
+      </section>
+    </main>
+  </div>
+  <dialog id="preview-dialog" aria-labelledby="preview-title">
+    <div class="dialog-header"><h2 id="preview-title">Image preview</h2><button id="close-preview">Close</button></div>
+    <div id="dialog-image" class="dialog-image image-matte"><img id="large-image" alt="Full image preview"></div>
+    <p id="large-metadata" class="muted"></p>
+    <label class="view-setting dialog-setting">Image background
+      <select id="dialog-background">
+        <option value="auto">Auto</option>
+        <option value="light">White</option>
+        <option value="dark">Charcoal</option>
+      </select>
+    </label>
+    <div class="dialog-actions"><a id="original" target="_blank" rel="noopener noreferrer">Open source ↗</a><button id="choose-preview" class="primary">Use this logo</button></div>
+  </dialog>
+</body>
+</html>

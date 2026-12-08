@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { parse } from "csv-parse/sync";
 import * as cheerio from "cheerio";
@@ -619,7 +620,7 @@ function sleep(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
-async function runWrangler(args: string[]): Promise<string> {
+async function runWrangler(args: string[], maxBuffer = 30 * 1024 * 1024): Promise<string> {
   const wranglerScript = path.join(
     REPOSITORY_ROOT,
     "node_modules",
@@ -632,14 +633,14 @@ async function runWrangler(args: string[]): Promise<string> {
     [wranglerScript, ...args],
     {
       cwd: REPOSITORY_ROOT,
-      maxBuffer: 30 * 1024 * 1024,
+      maxBuffer,
       windowsHide: true,
     },
   );
   return result.stdout;
 }
 
-async function queryLocal<T>(sql: string): Promise<T[]> {
+async function queryLocal<T>(sql: string, maxBuffer?: number): Promise<T[]> {
   const output = await runWrangler([
     "d1",
     "execute",
@@ -648,7 +649,7 @@ async function queryLocal<T>(sql: string): Promise<T[]> {
     "--json",
     "--command",
     sql,
-  ]);
+  ], maxBuffer);
   const payload = JSON.parse(output) as Array<{
     results?: T[];
     success?: boolean;
@@ -3762,7 +3763,15 @@ async function runEvaluation(
   return { rows: [...existingRows, ...rows], retrieval: [...existingRetrievalRows, ...retrievalRows] };
 }
 
-main().catch((error: unknown) => {
-  console.error(cleanError(error));
-  process.exitCode = 1;
-});
+export {
+  elementAssetUrls, elementMetadata, HostLimiter, institutionMatchScore, isSignInPage, materializeInlineSvg,
+  normalizeUrl, queryLocal, queryRemote, renderableSvg, runWrangler, semanticAncestry,
+  sqlValue, structuralScore, tokenScore,
+};
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  main().catch((error: unknown) => {
+    console.error(cleanError(error));
+    process.exitCode = 1;
+  });
+}
