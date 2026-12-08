@@ -7,7 +7,10 @@ import { parse } from "csv-parse/sync";
 import * as cheerio from "cheerio";
 import type { Element } from "domhandler";
 import sharp, { type Metadata } from "sharp";
+import { z } from "zod";
+import { RenderedBranding } from "./rendered-branding.js";
 import {
+  OPENAI_LUNA_MODEL,
   OpenAILogoSelector,
   OpenAISelectionValidationError,
   OllamaLogoSelector,
@@ -41,7 +44,7 @@ const DEFAULT_MAX_PAGES = 4;
 const DEFAULT_MAX_CANDIDATES = 5;
 const DEFAULT_MIN_SCORE = 75;
 const DEFAULT_OLLAMA_MODEL = "qwen3-vl:4b";
-const DEFAULT_OPENAI_MODEL = "gpt-5.4-nano";
+const DEFAULT_OPENAI_MODEL = OPENAI_LUNA_MODEL;
 const DEFAULT_AI_THRESHOLD = 0.8;
 const DEFAULT_AI_CONCURRENCY = 1;
 const DEFAULT_AI_KEEP_ALIVE = "30m";
@@ -50,6 +53,7 @@ const MAX_DISCOVERY_CANDIDATES = 144;
 const TEXT_RANK_BATCH_SIZE = 36;
 const TEXT_RANK_RESULT_SIZE = 12;
 const TEXT_EXPLORATION_RESULT_SIZE = 2;
+const MIN_RASTER_FAVICON_EDGE = 128;
 const MAX_HTML_BYTES = 2 * 1024 * 1024;
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 512 * 1024;
@@ -58,6 +62,7 @@ const VISION_PREVIEW_MAX_EDGE = 320;
 
 type Category = "college" | "high_school";
 type AiProvider = "ollama" | "openai";
+type ShortlistMode = "semantic" | "visual";
 
 type Institution = {
   id: string;
@@ -70,8 +75,10 @@ type Institution = {
 };
 
 type Options = {
-  limit: number;
+  limit: number | null;
   seed: string;
+  sample: string | null;
+  compareShortlists: boolean;
   concurrency: number;
   perHostDelayMs: number;
   timeoutMs: number;
@@ -107,6 +114,8 @@ type Candidate = {
   qualification: "strong" | "exploration" | "fallback";
   initialScore: number;
   reasons: string[];
+  renderedOrder?: number;
+  reviewImage?: Buffer;
 };
 
 type DiscoveryAuditEntry = {
@@ -116,7 +125,7 @@ type DiscoveryAuditEntry = {
   pageRegion: string;
   metadata: string;
   ancestry: string;
-  status: "collapsed_responsive_variant" | "filtered_inline_svg";
+  status: "collapsed_responsive_variant" | "filtered_inline_svg" | "rendered_page_error";
   reason: string;
 };
 
@@ -169,6 +178,7 @@ type CandidateResult = {
   previewBytes: number;
   width: number;
   height: number;
+  vector: boolean;
   score: number;
   reasons: string[];
   finalUrl: string;
@@ -190,6 +200,7 @@ type RetrievalReviewRow = {
   ancestry: string;
   batch_rank: string;
   final_rank: string;
+  shown_to_vision: string;
   status: string;
   error: string;
 };
@@ -319,6 +330,7 @@ const RETRIEVAL_HEADER = [
   "ancestry",
   "batch_rank",
   "final_rank",
+  "shown_to_vision",
   "status",
   "error",
 ] as const;
@@ -371,8 +383,10 @@ This evaluation script reads local D1 and writes only to data/logos. It never
 changes D1 or R2.
 
 Options:
-  --limit <count>              Schools to evaluate; balanced across categories (default: ${DEFAULT_LIMIT})
+  --limit <count>              Cap schools to evaluate (default: ${DEFAULT_LIMIT} random schools or the full named sample)
   --seed <value>               Reproduce the random school sample; printed when omitted
+  --sample <name>               Evaluate a named list from scripts/logos/samples
+  --compare-shortlists         Compare semantic and visual shortlists on a named sample
   --concurrency <count>        Concurrent school evaluations (default: ${DEFAULT_CONCURRENCY})
   --per-host-delay-ms <ms>     Minimum delay between requests to one host (default: ${DEFAULT_PER_HOST_DELAY_MS})
   --timeout-ms <ms>            Per-request timeout (default: ${DEFAULT_TIMEOUT_MS})
@@ -400,8 +414,10 @@ Options:
 function parseOptions(argv: string[]): Options {
   if (argv.includes("--help") || argv.includes("-h")) usage();
 
-  let limit = DEFAULT_LIMIT;
-  let seed: string = randomUUID();
+  let limit: number | null = null;
+  let seed: string | undefined;
+  let sample: string | null = null;
+  let compareShortlists = false;
   let concurrency = DEFAULT_CONCURRENCY;
   let perHostDelayMs = DEFAULT_PER_HOST_DELAY_MS;
   let timeoutMs = DEFAULT_TIMEOUT_MS;
@@ -425,6 +441,10 @@ function parseOptions(argv: string[]): Options {
 
   for (let index = 0; index < argv.length; index += 1) {
     const argument = argv[index];
+    if (argument === "--compare-shortlists") {
+      compareShortlists = true;
+      continue;
+    }
     if (argument === "--refresh-failed") {
       refreshFailed = true;
       continue;
@@ -450,7 +470,7 @@ function parseOptions(argv: string[]): Options {
       continue;
     }
     if (
-      ["--seed", "--ai-provider", "--ai-model", "--ai-prompt-mode", "--ai-response-detail", "--ollama-url", "--ai-keep-alive"].includes(
+      ["--seed", "--sample", "--ai-provider", "--ai-model", "--ai-prompt-mode", "--ai-response-detail", "--ollama-url", "--ai-keep-alive"].includes(
         argument,
       )
     ) {
@@ -459,6 +479,12 @@ function parseOptions(argv: string[]): Options {
         throw new Error(`${argument} requires a value.`);
       index += 1;
       if (argument === "--seed") seed = value;
+      if (argument === "--sample") {
+        if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(value)) {
+          throw new Error("--sample must be a lowercase name such as boston-st-louis.");
+        }
+        sample = value;
+      }
       if (argument === "--ai-provider") {
         if (value !== "ollama" && value !== "openai")
           throw new Error("--ai-provider must be ollama or openai.");
@@ -514,7 +540,7 @@ function parseOptions(argv: string[]): Options {
     throw new Error(`Unknown option: ${argument}`);
   }
 
-  if (limit < 1 || concurrency < 1 || perHostDelayMs < 0 || timeoutMs < 1)
+  if ((limit !== null && limit < 1) || concurrency < 1 || perHostDelayMs < 0 || timeoutMs < 1)
     throw new Error(
       "--limit, --concurrency, --per-host-delay-ms, and --timeout-ms must be positive.",
     );
@@ -533,6 +559,10 @@ function parseOptions(argv: string[]): Options {
     );
   if (apply && !aiEnabled)
     throw new Error("--apply requires AI selection; remove --no-ai.");
+  if (apply && sample)
+    throw new Error("--sample is for evaluation and cannot be combined with --apply.");
+  if (compareShortlists && (!sample || !aiEnabled || refreshFailed))
+    throw new Error("--compare-shortlists requires an AI-enabled named sample and a fresh comparison.");
   if (apply && (renderReview || resetReview))
     throw new Error(
       "--apply cannot be combined with --render-review or --reset-review.",
@@ -545,7 +575,9 @@ function parseOptions(argv: string[]): Options {
     throw new Error("--ai-prompt-mode token-optimized is available only with --ai-provider openai.");
   return {
     limit,
-    seed,
+    seed: seed ?? sample ?? randomUUID(),
+    sample,
+    compareShortlists,
     concurrency,
     perHostDelayMs,
     timeoutMs,
@@ -773,6 +805,12 @@ function sameSite(url: string, rootUrl: string): boolean {
   }
 }
 
+function isSignInPage(url: string): boolean {
+  const { hostname, pathname } = new URL(url);
+  return /^(?:sso|idp|shibboleth|login|auth)\./i.test(hostname) ||
+    /(?:^|\/)(?:sso|idp|saml2?|login|sign-in|oauth2?)(?:\/|$)/i.test(pathname);
+}
+
 function parseAttributes(tag: string): Map<string, string> {
   const attributes = new Map<string, string>();
   const pattern = /([:\w-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
@@ -895,18 +933,25 @@ function configureOutputDirectory(
   provider: AiProvider,
   model: string,
   promptMode: LogoPromptMode,
+  sample: string | null,
 ): void {
-  OUTPUT_DIR =
+  const root = sample ? path.join(LOGOS_DIR, "samples", sample) : LOGOS_DIR;
+  const output =
     provider === "openai"
       ? promptMode === "token-optimized"
         ? path.join(
-            LOGOS_DIR,
+            root,
             "openai",
             outputDirectoryName(model),
             "token-optimized",
           )
-        : path.join(LOGOS_DIR, "openai", outputDirectoryName(model))
-      : LOGOS_DIR;
+        : path.join(root, "openai", outputDirectoryName(model))
+      : root;
+  setReviewDirectory(output);
+}
+
+function setReviewDirectory(output: string): void {
+  OUTPUT_DIR = output;
   REVIEW_CSV = path.join(OUTPUT_DIR, "logo-review.csv");
   MANIFEST_CSV = path.join(OUTPUT_DIR, "logo-manifest.csv");
   REVIEW_HTML = path.join(OUTPUT_DIR, "logo-review.html");
@@ -950,26 +995,70 @@ function inlineSvgHasUiContext(context: string): boolean {
   );
 }
 
-function materializeInlineSvg(
+function svgDefinitions(
   $: cheerio.CheerioAPI,
-  element: Element,
+  svg: string,
+  embedded: Set<string> = new Set(),
 ): string {
+  const reference = /(?:href=["']|url\(["']?)#([^"')\s]+)/gi;
+  const ids = [...svg.matchAll(reference)].map((match) => match[1]);
+  if (!ids.length) return "";
+  const definitions = new Map($("[id]").toArray().map((target) => [target.attribs.id, target]));
+  const include = new Set<string>();
+  // Follow referenced gradients, masks, and other definitions as well as symbols.
+  for (const id of ids) {
+    const target = definitions.get(id);
+    if (!target || embedded.has(id) || include.has(id)) continue;
+    include.add(id);
+    for (const match of $.html(target).matchAll(reference)) ids.push(match[1]);
+  }
+  return [...include].map((id) => $.html(definitions.get(id)!)).join("");
+}
+
+function materializeInlineSvg($: cheerio.CheerioAPI, element: Element): string {
   const svg = $.html(element);
-  const referenceIds = [
-    ...svg.matchAll(/(?:href|xlink:href)=["']#([^"']+)["']/gi),
-  ].map((match) => match[1]);
-  if (referenceIds.length === 0) return svg;
-  const definitions = [...new Set(referenceIds)]
-    .map((id) =>
-      $("[id]")
-        .filter((_, target) => target.attribs?.id === id)
-        .first(),
-    )
-    .filter((target) => target.length > 0)
-    .map((target) => $.html(target))
-    .join("");
-  if (!definitions) return svg;
-  return svg.replace(/<\/svg>\s*$/i, `<defs>${definitions}</defs></svg>`);
+  const embedded = new Set($(element).find("[id]").toArray().map((target) => target.attribs.id));
+  const markup = svgDefinitions($, svg, embedded);
+  return markup ? svg.replace(/<\/svg>\s*$/i, `<defs>${markup}</defs></svg>`) : svg;
+}
+
+async function renderableSvg(
+  svg: string,
+  pageUrl: string,
+  loadSprite: (url: string) => Promise<string>,
+): Promise<Buffer> {
+  const $ = cheerio.load(svg, { xmlMode: true }, false);
+  const root = $("svg").first();
+  root.attr("xmlns", "http://www.w3.org/2000/svg");
+  root.attr("xmlns:xlink", "http://www.w3.org/1999/xlink");
+  for (const use of root.find("use").toArray()) {
+    const link = use.attribs.href ?? use.attribs["xlink:href"];
+    if (!link) continue;
+    let id = link.slice(1);
+    if (!link.startsWith("#")) {
+      const target = new URL(link, pageUrl);
+      id = decodeURIComponent(target.hash.slice(1));
+      const url = normalizeUrl(target.href);
+      if (!id || !url) throw new Error("External SVG use is missing a valid symbol reference.");
+      const sprite = cheerio.load(await loadSprite(url), { xmlMode: true }, false);
+      const symbol = sprite("[id]").filter((_, element) => element.attribs.id === id).first();
+      if (!symbol.length) throw new Error(`SVG sprite is missing symbol #${id}.`);
+      const scopedId = `sprite-${createHash("sha256").update(url).update(id).digest("hex").slice(0, 16)}`;
+      if (!root.find(`[id="${scopedId}"]`).length) {
+        const selected = symbol.clone().attr("id", scopedId);
+        const embedded = new Set([id, ...symbol.find("[id]").toArray().map((element) => element.attribs.id)]);
+        const markup = sprite.xml(selected);
+        root.append(`<defs>${markup}${svgDefinitions(sprite, markup, embedded)}</defs>`);
+      }
+      id = scopedId;
+      $(use).attr("href", `#${id}`).removeAttr("xlink:href");
+    }
+    const definition = root.find("[id]").filter((_, element) => element.attribs.id === id).first();
+    if (!definition.length) throw new Error(`SVG is missing symbol #${id}.`);
+    const viewBox = definition.attr("viewBox");
+    if (!root.attr("viewBox") && viewBox) root.attr("viewBox", viewBox);
+  }
+  return Buffer.from($.xml(root), "utf8");
 }
 
 function institutionMatchScore(
@@ -1033,8 +1122,9 @@ function structuralScore(value: string): { score: number; reasons: string[] } {
 }
 
 function semanticAncestry(
-  $: cheerio.CheerioAPI,
   element: Element,
+  pageUrl: string,
+  website: string,
 ): { ancestry: string; pageRegion: string } {
   const parts: string[] = [];
   let pageRegion = "document";
@@ -1044,6 +1134,14 @@ function semanticAncestry(
     if (tagName) {
       const attributes: Record<string, string> = current.attribs ?? {};
       const details: string[] = [];
+      if (tagName === "a" && attributes.href && !/^[#?]/.test(attributes.href.trim())) {
+        const target = normalizeUrl(attributes.href, pageUrl);
+        const home = normalizeUrl(website);
+        if (target && home && sameSite(target, home) &&
+            (new URL(target).pathname === "/" || target === home)) {
+          details.push("home-link");
+        }
+      }
       for (const name of [
         "id",
         "class",
@@ -1060,7 +1158,7 @@ function semanticAncestry(
         if (
           !name.startsWith("data-") ||
           !value ||
-          !/(logo|brand|identity|image|school|header)/i.test(`${name} ${value}`)
+          (name !== "data-icon" && !/(logo|brand|identity|image|school|header)/i.test(`${name} ${value}`))
         )
           continue;
         details.push(`${name}=${value.replace(/\s+/g, " ").slice(0, 160)}`);
@@ -1207,6 +1305,27 @@ function isClearlyUiCandidate(candidate: Candidate): boolean {
     likelyUiAsset(`${candidate.url ?? ""} ${candidate.metadata}`);
 }
 
+function isUiControl(ancestry: string): boolean {
+  const nearby = ancestry.split(" > ", 3).join(" > ");
+  return /(?:aria-label|title)=(?:expand\s*\/\s*collapse|(?:open|close|toggle|show|hide)\b[^;)]*\b(?:menu|navigation|search)\b)|\b(?:button|menuitem)\(|\bdata-icon=(?:bars|magnifying-glass|chevron-[a-z]+)\b/i.test(nearby);
+}
+
+function brandingRegion(ancestry: string, pageRegion: string): string | null {
+  if (ancestry.includes("home-link")) return "home";
+  return ["header", "nav", "footer"].includes(pageRegion) ? pageRegion : null;
+}
+
+function normalBrandingCandidates(candidates: Candidate[], homePage: string): Candidate[] {
+  return candidates.filter((candidate) => !isFaviconCandidate(candidate) &&
+    Boolean(brandingRegion(candidate.ancestry, candidate.pageRegion)) &&
+    candidate.qualification !== "fallback" &&
+    !isUiControl(candidate.ancestry) && !likelyNonLogoAsset(`${candidate.url ?? ""} ${candidate.metadata}`))
+    .sort((left, right) =>
+      Number(right.sourcePageUrl === homePage) - Number(left.sourcePageUrl === homePage) ||
+      right.initialScore - left.initialScore || left.key.localeCompare(right.key),
+    );
+}
+
 function isAcceptableAiAssessment(
   candidate: CandidateResult,
   assessment: { kind: LogoCandidateKind; eligible: boolean } | null | undefined,
@@ -1221,6 +1340,8 @@ function isAllowedAiKind(
   kind: LogoCandidateKind,
   faviconFallback: boolean,
 ): boolean {
+  if (candidate.candidate.reviewImage) return false;
+  if (isFaviconCandidate(candidate.candidate) && !hasFaviconResolution(candidate)) return false;
   return (
     ACCEPTABLE_AI_KINDS.has(kind) ||
     // The VLM uses "icon" for compact, standalone institutional marks such
@@ -1233,6 +1354,24 @@ function isAllowedAiKind(
       isFaviconCandidate(candidate.candidate) &&
       kind === "icon")
   );
+}
+
+function hasFaviconResolution(candidate: CandidateResult): boolean {
+  return candidate.vector || Math.min(candidate.width, candidate.height) >= MIN_RASTER_FAVICON_EDGE;
+}
+
+function faviconFamily(url: string): string {
+  const parsed = new URL(url);
+  const filename = parsed.pathname.replace(/[-_.](?:\d{2,3}x\d{2,3}|16|24|32|48|57|64|72|96|120|128|144|152|167|180|192|256|384|512)(?=\.[a-z]+$)/i, "");
+  return `${parsed.origin}${filename.replace(/\.(?:png|webp|ico|svg)$/i, "")}${parsed.search}`;
+}
+
+function declaredFaviconEdge(candidate: Candidate): number {
+  const url = new URL(candidate.url!);
+  if (/\.svg$/i.test(url.pathname)) return Number.MAX_SAFE_INTEGER;
+  const square = `${candidate.metadata} ${url.pathname}`.match(/(\d{2,3})x(\d{2,3})/i);
+  const suffix = url.pathname.match(/[-_.](\d{2,3})(?=\.[a-z]+$)/i);
+  return square ? Math.min(Number(square[1]), Number(square[2])) : Number(suffix?.[1] ?? 0);
 }
 
 function addCandidate(
@@ -1261,7 +1400,7 @@ function addImageCandidate(
   if (!url) return;
   if (isVideoAsset(url, signalText)) return;
   const assetText = assetSignalText(url, `${signalText} ${ancestry}`);
-  if (rejectedAsset(assetText)) return;
+  if (rejectedAsset(assetText) || isUiControl(ancestry)) return;
   const urlSignals = tokenScore(url);
   const contextSignals = tokenScore(`${signalText} ${ancestry}`);
   const institutionSignals = institutionMatchScore(institution, assetText);
@@ -1275,13 +1414,13 @@ function addImageCandidate(
     source === "document-icon" ||
     source === "web-manifest" ||
     source === "favicon-fallback";
-  const headerExploration =
+  const brandExploration =
     genericImageSource &&
-    pageRegion === "header" &&
+    Boolean(brandingRegion(ancestry, pageRegion)) &&
     !explicitSignal &&
     !likelyNonLogoAsset(assetText) &&
-    !likelyUiAsset(`${signalText} ${ancestry}`);
-  if (source === "css-background" && !explicitSignal) return;
+    !likelyUiAsset(`${signalText} ${ancestry}`) && !isUiControl(ancestry);
+  if (source === "css-background" && !explicitSignal && !brandExploration) return;
   if (!genericImageSource && !fallbackSource && !explicitSignal) return;
   const contextScore = genericImageSource
     ? Math.trunc(contextSignals.score * 0.35)
@@ -1298,7 +1437,7 @@ function addImageCandidate(
     pageRegion,
     qualification: explicitSignal
       ? "strong"
-      : headerExploration
+      : brandExploration
         ? "exploration"
         : "fallback",
     initialScore:
@@ -1313,7 +1452,7 @@ function addImageCandidate(
       ...contextSignals.reasons.map((reason) => `context-${reason}`),
       ...institutionSignals.reasons,
       ...structureSignals.reasons,
-      ...(headerExploration ? ["exploration:header"] : []),
+      ...(brandExploration ? ["exploration:branding-region"] : []),
     ],
   });
 }
@@ -1332,15 +1471,14 @@ function addInlineSvgCandidate(
       .match(/<title\b[^>]*>([\s\S]*?)<\/title\s*>/i)?.[1]
       ?.replace(/<[^>]*>/g, " ") ?? "";
   const signals = `${svgTitle} ${svg.slice(0, 2_000)} ${context} ${ancestry}`;
-  if (rejectedAsset(signals)) return "known vendor, platform, or UI asset";
+  if (rejectedAsset(signals) || isUiControl(ancestry)) return "known vendor, platform, or UI asset";
   const tokenSignals = tokenScore(signals);
   const institutionSignals = institutionMatchScore(institution, signals);
   const structureSignals = structuralScore(`${context} ${ancestry}`);
   const directIdentity = inlineSvgHasDirectLogoContext(signals);
-  const headerOrNav = /\b(?:header|nav)\b/i.test(ancestry);
   const uiContext = inlineSvgHasUiContext(signals);
   const identityFallback =
-    headerOrNav && !uiContext && !likelyNonLogoAsset(signals);
+    Boolean(brandingRegion(ancestry, pageRegion)) && !uiContext && !likelyNonLogoAsset(signals);
   if (
     !directIdentity &&
     !hasPositiveLogoSignal(signals) &&
@@ -1348,7 +1486,7 @@ function addInlineSvgCandidate(
     !identityFallback
   )
     return "no identity, institution-name, or non-UI header signal";
-  const key = `inline-svg:${createHash("sha256").update(pageUrl).update(svg).digest("hex")}`;
+  const key = `inline-svg:${createHash("sha256").update(new URL(pageUrl).origin).update(svg).digest("hex")}`;
   const strongSignal =
     directIdentity || hasPositiveLogoSignal(signals) || institutionSignals.score > 0;
   addCandidate(candidates, {
@@ -1376,7 +1514,7 @@ function addInlineSvgCandidate(
       ...tokenSignals.reasons,
       ...institutionSignals.reasons,
       ...structureSignals.reasons,
-      ...(!strongSignal && identityFallback ? ["exploration:header"] : []),
+      ...(!strongSignal && identityFallback ? ["exploration:branding-region"] : []),
     ],
   });
   return null;
@@ -1392,7 +1530,7 @@ function relevantLinks(
   for (const match of html.matchAll(pattern)) {
     const attributes = parseAttributes(match[1]);
     const url = normalizeUrl(attributes.get("href") ?? "", pageUrl);
-    if (!url || !sameSite(url, rootUrl)) continue;
+    if (!url || !sameSite(url, rootUrl) || isSignInPage(url)) continue;
     const text =
       `${url} ${attributes.get("title") ?? ""} ${match[2].replace(/<[^>]*>/g, " ")}`.toLowerCase();
     const matches = RELEVANT_PAGE_TOKENS.filter((token) =>
@@ -1428,7 +1566,7 @@ function discoverHtmlCandidates(
     candidateUrl: string,
     chosenUrl: string,
   ): void => {
-    const context = semanticAncestry($, element);
+    const context = semanticAncestry(element, pageUrl, institution.website);
     auditEntries.push({
       source:
         element.tagName?.toLowerCase() === "source"
@@ -1459,7 +1597,7 @@ function discoverHtmlCandidates(
         href,
         rel.includes("icon") ? "document-icon" : "metadata-image",
         0,
-        elementMetadata(element),
+        `${elementMetadata(element)}${attributes.sizes ? `; sizes=${attributes.sizes}` : ""}`,
         "head",
         "head",
         "head",
@@ -1495,7 +1633,7 @@ function discoverHtmlCandidates(
     imageElements.forEach((element) => pictureDescendants.add(element));
     const preferred = preferredImageVariant(imageElements);
     if (!preferred) return;
-    const context = semanticAncestry($, preferred.chosen.element);
+    const context = semanticAncestry(preferred.chosen.element, pageUrl, institution.website);
     addImageCandidate(
       candidates,
       institution,
@@ -1529,7 +1667,7 @@ function discoverHtmlCandidates(
         ? "picture-source"
         : "image-element";
     const metadata = elementMetadata(element);
-    const context = semanticAncestry($, element);
+    const context = semanticAncestry(element, pageUrl, institution.website);
     const preferred = preferredImageVariant([element]);
     if (!preferred) return;
     addImageCandidate(
@@ -1555,7 +1693,7 @@ function discoverHtmlCandidates(
   });
   $("[style]").each((_, element) => {
     const style = element.attribs?.style ?? "";
-    const context = semanticAncestry($, element);
+    const context = semanticAncestry(element, pageUrl, institution.website);
     for (const match of style.matchAll(/url\(\s*["']?([^"')]+)["']?\s*\)/gi)) {
       addImageCandidate(
         candidates,
@@ -1586,17 +1724,15 @@ function discoverHtmlCandidates(
     );
   }
   $("svg").each((_, element) => {
-    const context = semanticAncestry($, element);
+    const context = semanticAncestry(element, pageUrl, institution.website);
     const metadata = elementMetadata(element);
-    const reason = addInlineSvgCandidate(
-      candidates,
-      institution,
-      pageUrl,
-      materializeInlineSvg($, element),
-      metadata,
-      context.ancestry,
-      context.pageRegion,
-    );
+    const hidden = $(element).closest("[hidden], defs, symbol").length > 0 ||
+      /(?:display\s*:\s*none|visibility\s*:\s*hidden)\b/i.test(element.attribs.style ?? "");
+    const hasDrawing = $(element).children().toArray().some((child) =>
+      !["defs", "symbol", "title", "desc", "metadata", "style"].includes(child.tagName.toLowerCase()));
+    const reason = hidden || !hasDrawing ? "hidden SVG or symbol definitions only" :
+      addInlineSvgCandidate(candidates, institution, pageUrl, materializeInlineSvg($, element),
+        metadata, context.ancestry, context.pageRegion);
     if (reason)
       auditEntries.push({
         source: "inline-svg",
@@ -1844,7 +1980,7 @@ async function fetchImage(
 
 async function makeWebp(
   bytes: Buffer,
-): Promise<{ bytes: Buffer; width: number; height: number }> {
+): Promise<{ bytes: Buffer; width: number; height: number; vector: boolean }> {
   let metadata: Metadata;
   try {
     metadata = await sharp(bytes, {
@@ -1856,6 +1992,7 @@ async function makeWebp(
   }
   if (!metadata.width || !metadata.height)
     throw new Error("Image dimensions are unavailable.");
+  const vector = metadata.format === "svg";
   const attempts = [
     { width: 512, quality: 82 },
     { width: 384, quality: 76 },
@@ -1867,6 +2004,7 @@ async function makeWebp(
     const webp = await sharp(bytes, {
       animated: false,
       limitInputPixels: 40_000_000,
+      ...(vector && { density: Math.max(72, Math.ceil(72 * attempt.width / Math.max(metadata.width, metadata.height))) }),
     })
       .rotate()
       .resize({
@@ -1877,8 +2015,11 @@ async function makeWebp(
       })
       .webp({ quality: attempt.quality, effort: 4, smartSubsample: true })
       .toBuffer();
-    if (webp.length <= MAX_WEBP_BYTES)
-      return { bytes: webp, width: metadata.width, height: metadata.height };
+    if (webp.length <= MAX_WEBP_BYTES) {
+      const alpha = await sharp(webp).ensureAlpha().extractChannel(3).raw().toBuffer();
+      if (!alpha.some((value) => value > 16)) throw new Error("Rendered image contains no visible pixels.");
+      return { bytes: webp, width: metadata.width, height: metadata.height, vector };
+    }
   }
   throw new Error(`Could not compress below ${MAX_WEBP_BYTES} bytes.`);
 }
@@ -2008,6 +2149,7 @@ function retrievalRow(
     ancestry: candidate.ancestry,
     batch_rank: "",
     final_rank: "",
+    shown_to_vision: "",
     status: "not_ranked",
     error: "",
     ...overrides,
@@ -2036,6 +2178,7 @@ function discoveryAuditRow(
     ancestry: entry.ancestry,
     batch_rank: "",
     final_rank: "",
+    shown_to_vision: "",
     status: entry.status,
     error: entry.reason,
   };
@@ -2045,6 +2188,7 @@ async function rankCandidateInventory(
   institution: Institution,
   seed: string,
   candidates: Candidate[],
+  homePage: string,
   selector: LogoSelector,
   aiQueue: WorkQueue,
   maxCandidates: number,
@@ -2056,14 +2200,15 @@ async function rankCandidateInventory(
   const rankable = indexed.filter(
     ({ candidate }) => !isFaviconCandidate(candidate),
   );
-  const exploration = rankable
-    .filter(({ candidate }) => candidate.qualification === "exploration")
-    .sort(
-      (left, right) =>
-        right.candidate.initialScore - left.candidate.initialScore ||
-        left.candidate.key.localeCompare(right.candidate.key),
-    )
-    .slice(0, Math.min(TEXT_EXPLORATION_RESULT_SIZE, maxCandidates));
+  const branding = normalBrandingCandidates(candidates, homePage);
+  const indexes = new Map(indexed.map((entry) => [entry.candidate.key, entry]));
+  const byRegion = new Map<string, Candidate>();
+  for (const candidate of branding) {
+    const region = brandingRegion(candidate.ancestry, candidate.pageRegion)!;
+    if (!byRegion.has(region)) byRegion.set(region, candidate);
+  }
+  const exploration = [...byRegion.values()].slice(0, Math.min(TEXT_EXPLORATION_RESULT_SIZE, maxCandidates))
+    .map((candidate) => indexes.get(candidate.key)!);
   const shortlisted: Array<{ candidate: Candidate; index: number }> = [];
   let queueWaitMs = 0;
   let executionMs = 0;
@@ -2085,10 +2230,7 @@ async function rankCandidateInventory(
     textRanked: Array<{ candidate: Candidate; index: number }>,
   ): TextRankingResult => {
     const explorationIndexes = new Set(exploration.map((entry) => entry.index));
-    // Keep these candidates even when the text model did rank them. The
-    // point of this small lane is to let the visual model inspect a couple
-    // of otherwise weakly-labelled header marks, rather than letting a
-    // text-only ordering push them below the visual cap.
+    // Keep structural branding candidates even when the text model drops them.
     const explorationToReserve = exploration;
     const ordinaryRanked = textRanked.filter(
       (entry) => !explorationIndexes.has(entry.index),
@@ -2116,7 +2258,7 @@ async function rankCandidateInventory(
         ...row,
         final_rank: String(rank + 1),
         status:
-          entry.candidate.qualification === "exploration"
+          explorationIndexes.has(entry.index)
             ? "selected_for_visual_exploration"
             : "selected_for_visual",
       });
@@ -2199,56 +2341,23 @@ async function rankCandidateInventory(
   return finalize(rankedEntries);
 }
 
-async function evaluateInstitution(
+type InstitutionDiscovery = {
+  candidates: Map<string, Candidate>;
+  audit: DiscoveryAuditEntry[];
+  firstError: string | null;
+  rootUrl: string;
+  rendered: boolean;
+};
+
+async function discoverInstitution(
   institution: Institution,
   options: Options,
   limiter: HostLimiter,
-  selector: LogoSelector | null,
-  aiQueue: WorkQueue | null,
-): Promise<EvaluationResult> {
-  const startedAt = Date.now();
-  const timings = {
-    discoveryMs: 0,
-    textQueueWaitMs: 0,
-    textExecutionMs: 0,
-    conversionMs: 0,
-    visionQueueWaitMs: 0,
-    visionExecutionMs: 0,
-    totalMs: 0,
-  };
-  const usage: AiUsage = {
-    text: emptyTokenUsage(),
-    vision: emptyTokenUsage(),
-  };
-  const discoveryAuditEntries: DiscoveryAuditEntry[] = [];
-  const complete = (
-    reviewRows: ReviewRow[],
-    retrievalRows: RetrievalReviewRow[],
-  ): EvaluationResult => ({
-    reviewRows,
-    retrievalRows: [
-      ...retrievalRows,
-      ...discoveryAuditEntries.map((entry, index) =>
-        discoveryAuditRow(institution, options.seed, entry, index + 1),
-      ),
-    ],
-    timings: { ...timings, totalMs: Date.now() - startedAt },
-    usage,
-  });
+): Promise<InstitutionDiscovery> {
   const website = normalizeUrl(institution.website);
-  if (!website)
-    return complete(
-      [
-        reviewRow(institution, {
-          run_seed: options.seed,
-          status: "error",
-          error: "Invalid website URL.",
-        }),
-      ],
-      [],
-    );
-
   const candidates = new Map<string, Candidate>();
+  const audit: DiscoveryAuditEntry[] = [];
+  if (!website) return { candidates, audit, firstError: "Invalid website URL.", rootUrl: "", rendered: false };
   const pageQueue = [website];
   const visited = new Set<string>();
   let firstError: string | null = null;
@@ -2260,13 +2369,14 @@ async function evaluateInstitution(
     visited.add(currentUrl);
     try {
       const page = await fetchPage(currentUrl, options, limiter);
+      if (isSignInPage(page.finalUrl)) throw new Error("Page redirected to a sign-in endpoint.");
       if (visited.size === 1) rootUrl = page.finalUrl;
       const discovered = discoverHtmlCandidates(
         institution,
         page.html,
         page.finalUrl,
       );
-      discoveryAuditEntries.push(...discovered.auditEntries);
+      audit.push(...discovered.auditEntries);
       for (const candidate of discovered.candidates)
         addCandidate(candidates, candidate);
       for (const link of relevantLinks(page.html, page.finalUrl, rootUrl)) {
@@ -2293,9 +2403,97 @@ async function evaluateInstitution(
       firstError ??= cleanError(error);
     }
   }
+  return { candidates, audit, firstError, rootUrl, rendered: false };
+}
+
+async function addRenderedDiscovery(
+  institution: Institution,
+  discovery: InstitutionDiscovery,
+  renderer: RenderedBranding,
+  queue: WorkQueue,
+  timeout: number,
+): Promise<void> {
+  if (!discovery.rootUrl || discovery.rendered) return;
+  discovery.rendered = true;
+  try {
+    const { value: { url, assets } } = await queue.runWithTiming(() => renderer.discover(discovery.rootUrl, timeout));
+    if (isSignInPage(url)) throw new Error("Rendered page redirected to a sign-in endpoint.");
+    for (const [renderedOrder, asset] of assets.entries()) {
+      const assetUrl = asset.url ? normalizeUrl(asset.url) : null;
+      if (!assetUrl && !asset.svg && !asset.image) continue;
+      const key = assetUrl ? assetIdentity(assetUrl) : `rendered:${createHash("sha256")
+        .update(asset.svg ?? asset.image!).digest("hex")}`;
+      const existing = discovery.candidates.get(key);
+      const pageRegion = asset.region === "home" ? "header" : asset.region;
+      const dimensions = `${Math.round(asset.width)}x${Math.round(asset.height)} CSS pixels`;
+      const ancestry = asset.region === "home" ? "a(home-link) > header" : asset.region;
+      // Keep the position of the best rendered occurrence when a mobile or
+      // responsive variant maps to the same source identity.
+      if (existing?.renderedOrder !== undefined) continue;
+      discovery.candidates.set(key, {
+        institution, key, renderedOrder,
+        sourcePageUrl: url,
+        url: existing?.url ?? assetUrl,
+        inlineSvg: asset.svg,
+        source: asset.source,
+        metadata: existing ? `${existing.metadata}; ${dimensions}` : dimensions,
+        ancestry, pageRegion,
+        qualification: "strong",
+        initialScore: Math.max(existing?.initialScore ?? 0, asset.region === "home" ? 105 : 70),
+        reasons: [`source:${asset.source}`, `rendered:${asset.region}`],
+        ...(asset.image ? { reviewImage: asset.image } : {}),
+      });
+    }
+  } catch (error) {
+    discovery.audit.push({
+      source: "rendered-page", candidateUrl: "", sourcePageUrl: discovery.rootUrl,
+      pageRegion: "document", metadata: "", ancestry: "", status: "rendered_page_error",
+      reason: cleanError(error),
+    });
+  }
+}
+
+function visualShortlist(candidates: Candidate[]): Candidate[] {
+  return candidates.filter((candidate) => candidate.renderedOrder !== undefined && !isFaviconCandidate(candidate))
+    .sort((left, right) => Number(Boolean(left.reviewImage)) - Number(Boolean(right.reviewImage)) ||
+      left.renderedOrder! - right.renderedOrder!);
+}
+
+async function evaluateInstitution(
+  institution: Institution,
+  options: Options,
+  limiter: HostLimiter,
+  selector: LogoSelector | null,
+  aiQueue: WorkQueue | null,
+  shortlist: ShortlistMode,
+  discover: (institution: Institution) => Promise<InstitutionDiscovery>,
+  render: (institution: Institution, discovery: InstitutionDiscovery) => Promise<void>,
+): Promise<EvaluationResult> {
+  const startedAt = Date.now();
+  const timings = {
+    discoveryMs: 0, textQueueWaitMs: 0, textExecutionMs: 0, conversionMs: 0,
+    visionQueueWaitMs: 0, visionExecutionMs: 0, totalMs: 0,
+  };
+  const usage: AiUsage = { text: emptyTokenUsage(), vision: emptyTokenUsage() };
+  const discovery = await discover(institution);
+  const { rootUrl, firstError } = discovery;
+  const discoveryAuditEntries = [...discovery.audit];
+  const complete = (reviewRows: ReviewRow[], retrievalRows: RetrievalReviewRow[]): EvaluationResult => ({
+    reviewRows,
+    retrievalRows: [...retrievalRows, ...discoveryAuditEntries.map((entry, index) =>
+      discoveryAuditRow(institution, options.seed, entry, index + 1))],
+    timings: { ...timings, totalMs: Date.now() - startedAt },
+    usage,
+  });
   timings.discoveryMs = Date.now() - startedAt;
 
-  const inventory = [...candidates.values()].slice(0, MAX_DISCOVERY_CANDIDATES);
+  const allCandidates = [...discovery.candidates.values()];
+  const preferred = normalBrandingCandidates(allCandidates, rootUrl);
+  const rendered = visualShortlist(allCandidates);
+  const discoveredFavicons = allCandidates.filter(isFaviconCandidate).sort((left, right) =>
+    declaredFaviconEdge(right) - declaredFaviconEdge(left) || right.initialScore - left.initialScore);
+  const inventory = [...new Set([...rendered, ...preferred.slice(0, 36), ...discoveredFavicons.slice(0, 16), ...allCandidates])]
+    .slice(0, MAX_DISCOVERY_CANDIDATES);
   const primaryInventory = inventory.filter(
     (candidate) => !isFaviconCandidate(candidate),
   );
@@ -2312,17 +2510,10 @@ async function evaluateInstitution(
           : "ai_disabled",
     }),
   );
-  const useFaviconFallback = (): void => {
-    usingFaviconFallback = true;
-    discoveryList = [...faviconInventory]
-      .sort(
-        (left, right) =>
-          right.initialScore - left.initialScore ||
-          left.key.localeCompare(right.key),
-      )
-      .slice(0, options.maxCandidates);
+  const fallbackCandidates = (): Candidate[] => {
+    const fallback = faviconInventory.slice(0, TEXT_RANK_RESULT_SIZE);
     const rankByKey = new Map(
-      discoveryList.map((candidate, index) => [candidate.key, index + 1]),
+      fallback.map((candidate, index) => [candidate.key, index + 1]),
     );
     retrievalRows = retrievalRows.map((row) => {
       const rank = rankByKey.get(
@@ -2336,13 +2527,23 @@ async function evaluateInstitution(
           }
         : row;
     });
+    return fallback;
   };
-  if (selector && aiQueue) {
+  if (shortlist === "visual") {
+    discoveryList = rendered.slice(0, TEXT_RANK_RESULT_SIZE);
+    const rankByKey = new Map(discoveryList.map((candidate, index) => [candidate.key, index + 1]));
+    retrievalRows = retrievalRows.map((row, index) => {
+      const rank = rankByKey.get(inventory[index].key);
+      return rank ? { ...row, final_rank: String(rank), status: "selected_by_visual_position" } :
+        isFaviconCandidate(inventory[index]) ? row : { ...row, status: "not_selected_by_visual_position" };
+    });
+  } else if (selector && aiQueue) {
     try {
       const ranked = await rankCandidateInventory(
         institution,
         options.seed,
         inventory,
+        rootUrl,
         selector,
         aiQueue,
         options.maxCandidates,
@@ -2352,8 +2553,6 @@ async function evaluateInstitution(
       timings.textQueueWaitMs = ranked.queueWaitMs;
       timings.textExecutionMs = ranked.executionMs;
       usage.text = ranked.usage;
-      if (discoveryList.length === 0 && faviconInventory.length > 0)
-        useFaviconFallback();
     } catch (error) {
       const message = `Text candidate ranking failed: ${cleanError(error)}`;
       return complete(
@@ -2379,9 +2578,7 @@ async function evaluateInstitution(
           left.key.localeCompare(right.key),
       )
       .slice(0, TEXT_RANK_RESULT_SIZE);
-    if (discoveryList.length === 0 && faviconInventory.length > 0)
-      useFaviconFallback();
-    else {
+    if (discoveryList.length > 0) {
       const rankByKey = new Map(
         discoveryList.map((candidate, index) => [candidate.key, index + 1]),
       );
@@ -2397,29 +2594,37 @@ async function evaluateInstitution(
       }));
     }
   }
-  if (discoveryList.length === 0) {
-    return complete(
-      [
-        reviewRow(institution, {
-          run_seed: options.seed,
-          status: firstError ? "error" : "no_candidates",
-          error: firstError ?? "No image candidates found.",
-        }),
-      ],
-      retrievalRows,
-    );
-  }
-
   const conversionStartedAt = Date.now();
+  const attempted = new Set<string>();
+  const shownToVision = new Set<string>();
+  const assetAudit = new Map<string, { status: string; error: string }>();
+  const sprites = new Map<string, Promise<string>>();
+  const loadSprite = (url: string): Promise<string> => {
+    let result = sprites.get(url);
+    if (!result) {
+      result = fetchImage(url, options, limiter).then((image) => image.bytes.toString("utf8"));
+      sprites.set(url, result);
+    }
+    return result;
+  };
+  const auditedRetrievalRows = (): RetrievalReviewRow[] => retrievalRows.map((row) => {
+    const key = inventory[Number(row.inventory_index) - 1]?.key;
+    const outcome = key ? assetAudit.get(key) : undefined;
+    return { ...row, ...outcome, shown_to_vision: key && shownToVision.has(key) ? "true" : "" };
+  });
   const convertCandidates = async (
     items: Candidate[],
   ): Promise<CandidateResult[]> => {
     const converted: CandidateResult[] = [];
     for (const candidate of items) {
+      if (attempted.has(candidate.key)) continue;
+      attempted.add(candidate.key);
       try {
-        const image = candidate.inlineSvg
+        const image = candidate.reviewImage ? {
+          bytes: candidate.reviewImage, contentType: "image/png", finalUrl: candidate.sourcePageUrl,
+        } : candidate.inlineSvg
           ? {
-              bytes: Buffer.from(candidate.inlineSvg, "utf8"),
+              bytes: await renderableSvg(candidate.inlineSvg, candidate.sourcePageUrl, loadSprite),
               contentType: "image/svg+xml",
               finalUrl: candidate.sourcePageUrl,
             }
@@ -2434,24 +2639,58 @@ async function evaluateInstitution(
           previewBytes: preview.bytes.length,
           width: preview.width,
           height: preview.height,
+          vector: preview.vector,
           score: scored.score,
           reasons: scored.reasons,
           finalUrl: image.finalUrl,
         });
-      } catch {
-        // An inaccessible, oversized, or invalid image is not useful for review.
+      } catch (error) {
+        assetAudit.set(candidate.key, { status: "conversion_failed", error: cleanError(error) });
       }
     }
     return converted;
   };
+  const rescueCandidates = (): Candidate[] => (shortlist === "visual" ? rendered : [...new Set([
+      ...preferred.filter((candidate) => inventory.includes(candidate)),
+      ...primaryInventory.filter((candidate) => candidate.qualification === "strong" && !isClearlyUiCandidate(candidate)),
+    ])]).filter((candidate) => !attempted.has(candidate.key)).slice(0, options.maxCandidates);
+  let rescueTried = false;
+  const convertRescue = async (): Promise<CandidateResult[]> => {
+    rescueTried = true;
+    const candidates = rescueCandidates();
+    for (const candidate of candidates) assetAudit.set(candidate.key, {
+      status: "selected_for_visual_rescue", error: "Ordinary branding considered before favicon fallback.",
+    });
+    return convertCandidates(candidates);
+  };
+  const convertRenderedFallback = async (): Promise<CandidateResult[]> => {
+    if (discovery.rendered || options.compareShortlists) return [];
+    const fallback = { ...discovery, candidates: new Map(discovery.candidates), audit: [] };
+    await render(institution, fallback);
+    discovery.rendered = fallback.rendered;
+    discoveryAuditEntries.push(...fallback.audit);
+    const candidates = visualShortlist([...fallback.candidates.values()])
+      .filter((candidate) => !attempted.has(candidate.key)).slice(0, options.maxCandidates);
+    const indexes = new Map(inventory.map((candidate, index) => [candidate.key, index]));
+    for (const candidate of candidates) {
+      const index = indexes.get(candidate.key) ?? inventory.length;
+      inventory[index] = candidate;
+      retrievalRows[index] = retrievalRow(institution, options.seed, candidate, index + 1, {
+        status: "selected_for_rendered_fallback",
+      });
+    }
+    return convertCandidates(candidates);
+  };
   let converted = await convertCandidates(discoveryList);
+  if (converted.length === 0) converted = await convertRescue();
+  if (converted.length === 0) converted = await convertRenderedFallback();
   if (
     converted.length === 0 &&
     !usingFaviconFallback &&
     faviconInventory.length > 0
   ) {
-    useFaviconFallback();
-    converted = await convertCandidates(discoveryList);
+    usingFaviconFallback = true;
+    converted = await convertCandidates(fallbackCandidates());
   }
   timings.conversionMs = Date.now() - conversionStartedAt;
   if (converted.length === 0) {
@@ -2459,25 +2698,21 @@ async function evaluateInstitution(
       [
         reviewRow(institution, {
           run_seed: options.seed,
-          status: "no_candidates",
-          error: "Discovered URLs did not yield downloadable images.",
+          status: firstError && inventory.length === 0 ? "error" : "no_candidates",
+          error: firstError && inventory.length === 0 ? firstError : "Discovered assets did not yield usable images.",
         }),
       ],
-      retrievalRows,
+      auditedRetrievalRows(),
     );
   }
 
-  const prepareSelected = (items: CandidateResult[]): CandidateResult[] => {
-    if (selector) {
-      const retrievalOrder = new Map(
-        discoveryList.map((candidate, index) => [candidate.key, index]),
-      );
-      items.sort(
-        (left, right) =>
-          (retrievalOrder.get(left.candidate.key) ?? Number.MAX_SAFE_INTEGER) -
-          (retrievalOrder.get(right.candidate.key) ?? Number.MAX_SAFE_INTEGER),
-      );
-    } else {
+  const prepareSelected = (items: CandidateResult[], faviconFallback: boolean): CandidateResult[] => {
+    if (faviconFallback) {
+      items.sort((left, right) =>
+        Number(right.vector) - Number(left.vector) ||
+        Math.min(right.width, right.height) - Math.min(left.width, left.height) ||
+        right.score - left.score);
+    } else if (!selector) {
       items.sort(
         (left, right) =>
           right.score - left.score ||
@@ -2486,10 +2721,20 @@ async function evaluateInstitution(
     }
     const unique = new Map<string, CandidateResult>();
     for (const candidate of items) {
-      const fingerprint = createHash("sha256")
-        .update(candidate.preview)
-        .digest("hex");
-      if (!unique.has(fingerprint)) unique.set(fingerprint, candidate);
+      const fingerprint = faviconFallback ? faviconFamily(candidate.finalUrl) :
+        createHash("sha256").update(candidate.preview).digest("hex");
+      const kept = unique.get(fingerprint);
+      if (kept && faviconFallback) {
+        assetAudit.set(candidate.candidate.key, { status: "collapsed_favicon_variant", error: `Kept ${kept.finalUrl}` });
+      } else if (!kept) {
+        unique.set(fingerprint, candidate);
+        if (faviconFallback && !hasFaviconResolution(candidate)) {
+          assetAudit.set(candidate.candidate.key, {
+            status: "favicon_below_resolution",
+            error: `Native ${candidate.width}x${candidate.height} raster is too small for automatic approval.`,
+          });
+        }
+      }
     }
     return [...unique.values()].slice(0, options.maxCandidates);
   };
@@ -2538,15 +2783,16 @@ async function evaluateInstitution(
       // Text ranking decides which assets are worth paying to inspect, but it
       // must not make Candidate 1 look inherently better to the VLM. Keep a
       // stable seeded shuffle so a rerun can still be reproduced.
+      const indexed = candidates.map((candidate, originalIndex) => ({ candidate, originalIndex }));
+      const usable = faviconFallback ? indexed.filter(({ candidate }) => hasFaviconResolution(candidate)) : indexed;
+      const sourceAssets = usable.filter(({ candidate }) => !candidate.candidate.reviewImage);
       const presented = shuffle(
-        candidates.map((candidate, originalIndex) => ({
-          candidate,
-          originalIndex,
-        })),
+        sourceAssets.length ? sourceAssets : usable.length ? usable : indexed,
         seededRandom(
           `${options.seed}:${institution.id}:visual:${faviconFallback ? "favicon" : "page"}`,
         ),
       );
+      for (const { candidate } of presented) shownToVision.add(candidate.candidate.key);
       const timedSelection = await aiQueue.runWithTiming(() =>
         selector.select({
           institution,
@@ -2591,6 +2837,10 @@ async function evaluateInstitution(
           ? "no_match"
           : !chosenAssessment?.eligible
             ? "not_eligible"
+            : candidates[selection.candidateIndex - 1].candidate.reviewImage
+            ? "rendered_crop_review_only"
+            : faviconFallback && !hasFaviconResolution(candidates[selection.candidateIndex - 1])
+            ? "favicon_below_resolution"
             : !isAllowedAiKind(
                   candidates[selection.candidateIndex - 1],
                   chosenAssessment.kind,
@@ -2623,7 +2873,7 @@ async function evaluateInstitution(
     }
   };
 
-  let selected = prepareSelected(converted);
+  let selected = prepareSelected(converted, usingFaviconFallback);
   await writeCandidatePreviews(selected);
   let visualResult = await runVisualSelection(selected, usingFaviconFallback);
   timings.visionQueueWaitMs = visualResult.queueWaitMs;
@@ -2650,43 +2900,47 @@ async function evaluateInstitution(
   };
   let aiAcceptedRank = acceptedRank();
 
-  // Do not let a favicon compete with normal page branding. If the primary
-  // visual pass had only weak assets and no plausible match, give the site's
-  // best favicon a dedicated second-pass evaluation instead. In particular,
-  // never replace a normal header logo merely because the model was hesitant.
-  const primaryHasIdentityCandidate = selected.some(
-    (candidate) =>
-      candidate.candidate.qualification !== "fallback" &&
-      !isClearlyUiCandidate(candidate.candidate),
-  );
-  if (
-    selector &&
-    visualResult.selection &&
-    aiAcceptedRank === null &&
-    !usingFaviconFallback &&
-    !primaryHasIdentityCandidate &&
-    visualResult.selection.candidateIndex === null &&
-    faviconInventory.length > 0
-  ) {
-    useFaviconFallback();
+  const earlierCandidates: CandidateResult[] = [];
+  const evaluateAnotherPass = async (items: CandidateResult[], faviconFallback: boolean): Promise<void> => {
+    if (items.length === 0) return;
+    earlierCandidates.push(...selected);
+    selected = prepareSelected(items, faviconFallback);
+    usingFaviconFallback = faviconFallback;
+    await writeCandidatePreviews(selected);
+    visualResult = await runVisualSelection(selected, faviconFallback);
+    timings.visionQueueWaitMs += visualResult.queueWaitMs;
+    timings.visionExecutionMs += visualResult.executionMs;
+    usage.vision = addTokenUsage(usage.vision, visualResult.usage);
+    aiAcceptedRank = acceptedRank();
+  };
+  const noPrimaryMatch = (): boolean =>
+    !usingFaviconFallback && visualResult.selection?.candidateIndex === null;
+  if (noPrimaryMatch() && !rescueTried) {
+    const started = Date.now();
+    const rescue = await convertRescue();
+    timings.conversionMs += Date.now() - started;
+    await evaluateAnotherPass(rescue, false);
+  }
+  if (noPrimaryMatch() && !discovery.rendered) {
+    const started = Date.now();
+    const renderedCandidates = await convertRenderedFallback();
+    timings.conversionMs += Date.now() - started;
+    await evaluateAnotherPass(renderedCandidates, false);
+  }
+  // Keep plausible ordinary branding for review when the model is uncertain.
+  if (noPrimaryMatch() && faviconInventory.length > 0) {
     const fallbackConversionStartedAt = Date.now();
-    const faviconConverted = await convertCandidates(discoveryList);
+    const faviconConverted = await convertCandidates(fallbackCandidates());
     timings.conversionMs += Date.now() - fallbackConversionStartedAt;
-    if (faviconConverted.length > 0) {
-      selected = prepareSelected(faviconConverted);
-      await writeCandidatePreviews(selected);
-      visualResult = await runVisualSelection(selected, true);
-      timings.visionQueueWaitMs += visualResult.queueWaitMs;
-      timings.visionExecutionMs += visualResult.executionMs;
-      usage.vision = addTokenUsage(usage.vision, visualResult.usage);
-      aiAcceptedRank = acceptedRank();
-    }
+    await evaluateAnotherPass(faviconConverted, true);
   }
   const selection = visualResult.selection;
   const aiStatus = visualResult.status;
   const aiError = visualResult.error;
   const rows: ReviewRow[] = [];
-  for (const [index, candidate] of selected.entries()) {
+  const reviewCandidates = [...selected, ...earlierCandidates];
+  if (earlierCandidates.length) await writeCandidatePreviews(reviewCandidates);
+  for (const [index, candidate] of reviewCandidates.entries()) {
     const rank = index + 1;
     const filePath = path.join(
       PREVIEW_DIR,
@@ -2708,7 +2962,8 @@ async function evaluateInstitution(
         auto_selected: String(
           selector
             ? rank === aiAcceptedRank
-            : rank === 1 && candidate.score >= options.minScore,
+            : rank === 1 && !candidate.candidate.reviewImage && candidate.score >= options.minScore &&
+              (!usingFaviconFallback || hasFaviconResolution(candidate)),
         ),
         status: "candidate",
         content_type: candidate.contentType,
@@ -2731,10 +2986,14 @@ async function evaluateInstitution(
         ai_duration_ms: selection ? String(selection.durationMs) : "",
         ai_kind: assessment?.kind ?? "",
         ai_eligible: assessment ? String(assessment.eligible) : "",
+        error: candidate.candidate.reviewImage ? "Rendered crop is for review only."
+          : isFaviconCandidate(candidate.candidate) && !hasFaviconResolution(candidate)
+          ? `Native raster must be at least ${MIN_RASTER_FAVICON_EDGE}×${MIN_RASTER_FAVICON_EDGE} to qualify for automatic approval.`
+          : "",
       }),
     );
   }
-  return complete(rows, retrievalRows);
+  return complete(rows, auditedRetrievalRows());
 }
 
 function seededRandom(seed: string): () => number {
@@ -2815,7 +3074,12 @@ function processedIds(rows: ReviewRow[], refreshFailed: boolean): Set<string> {
 async function selectInstitutions(
   options: Options,
   existing: Set<string>,
+  sampleInstitutions: Institution[] | null,
 ): Promise<Institution[]> {
+  if (sampleInstitutions) {
+    return sampleInstitutions.slice(0, options.limit ?? sampleInstitutions.length)
+      .filter((school) => !existing.has(school.id));
+  }
   const institutions = await queryLocal<Institution>(`SELECT
   id, name, normalized_name, category, city, state, website
 FROM educational_institutions
@@ -2834,7 +3098,8 @@ WHERE (logo_key IS NULL OR TRIM(logo_key) = '')
     eligible.filter((institution) => institution.category === "high_school"),
     random,
   );
-  const half = Math.floor(options.limit / 2);
+  const limit = options.limit ?? DEFAULT_LIMIT;
+  const half = Math.floor(limit / 2);
   const selected = [
     ...collegePool.slice(0, half),
     ...highSchoolPool.slice(0, half),
@@ -2845,9 +3110,29 @@ WHERE (logo_key IS NULL OR TRIM(logo_key) = '')
     random,
   );
   return shuffle(
-    [...selected, ...remainderPool.slice(0, options.limit - selected.length)],
+    [...selected, ...remainderPool.slice(0, limit - selected.length)],
     random,
   );
+}
+
+async function loadSample(name: string): Promise<Institution[]> {
+  const file = path.join(import.meta.dirname, "samples", `${name}.json`);
+  const rows = z.array(z.object({
+    name: z.string().trim().min(1),
+    category: z.enum(["college", "high_school"]),
+    city: z.string().trim().min(1),
+    state: z.string().regex(/^[A-Z]{2}$/),
+    website: z.url({ protocol: /^https?$/ }),
+  })).min(1).parse(JSON.parse(await readFile(file, "utf8")));
+  const institutions = rows.map((row) => ({
+    ...row,
+    id: `sample-${createHash("sha256").update(`${row.name}\0${row.website}`).digest("hex").slice(0, 16)}`,
+    normalized_name: row.name.normalize("NFKD").toLowerCase().replace(/\p{M}/gu, "").replace(/[^a-z0-9]+/g, " ").trim(),
+  }));
+  if (new Set(institutions.map((school) => school.id)).size !== institutions.length) {
+    throw new Error(`Sample ${name} contains duplicate schools.`);
+  }
+  return institutions;
 }
 
 async function ensureOutput(): Promise<void> {
@@ -2947,7 +3232,7 @@ async function appendManifestRows(rows: ReviewRow[]): Promise<void> {
 async function writeRetrievalRows(rows: RetrievalReviewRow[]): Promise<void> {
   const csv = rows
     .map((row) =>
-      RETRIEVAL_HEADER.map((header) => csvValue(row[header])).join(","),
+      RETRIEVAL_HEADER.map((header) => csvValue(row[header] ?? "")).join(","),
     )
     .join("\r\n");
   await writeFile(
@@ -3158,7 +3443,8 @@ async function writeRetrievalArtifacts(
           const source = row.source_page_url
             ? `<a href="${escapeHtml(row.source_page_url)}" target="_blank" rel="noreferrer">Open page</a>`
             : "";
-          return `<tr><td>${escapeHtml(row.inventory_index)}</td><td>${escapeHtml(row.batch_number || "—")}</td><td>${escapeHtml(row.batch_rank || "—")}</td><td>${escapeHtml(row.final_rank || "—")}</td><td><span class="status ${escapeHtml(row.status)}">${escapeHtml(row.status)}</span></td><td>${escapeHtml(row.page_region || "—")}</td><td>${escapeHtml(row.source)}</td><td>${asset}</td><td>${source}</td><td><code>${escapeHtml(row.metadata || "—")}</code></td><td><code>${escapeHtml(row.ancestry || "—")}</code></td><td>${escapeHtml(row.error || "")}</td></tr>`;
+          const shown = row.shown_to_vision === "true" ? "<br>Shown to vision" : "";
+          return `<tr><td>${escapeHtml(row.inventory_index)}</td><td>${escapeHtml(row.batch_number || "—")}</td><td>${escapeHtml(row.batch_rank || "—")}</td><td>${escapeHtml(row.final_rank || "—")}</td><td><span class="status ${escapeHtml(row.status)}">${escapeHtml(row.status)}</span>${shown}</td><td>${escapeHtml(row.page_region || "—")}</td><td>${escapeHtml(row.source)}</td><td>${asset}</td><td>${source}</td><td><code>${escapeHtml(row.metadata || "—")}</code></td><td><code>${escapeHtml(row.ancestry || "—")}</code></td><td>${escapeHtml(row.error || "")}</td></tr>`;
         })
         .join("\n");
       return `<section class="school"><header><h2>${escapeHtml(first.institution_name)}</h2><span>${escapeHtml(first.category)}</span><span>seed ${escapeHtml(first.run_seed || "legacy")}</span><a href="${escapeHtml(first.website)}" target="_blank" rel="noreferrer">Open school website</a></header><p>${group.length} discovery/audit row${group.length === 1 ? "" : "s"}. <strong>selected_for_visual</strong> rows were handed off by text ranking; <strong>selected_for_visual_exploration</strong> rows are a small safety lane for weakly-labelled header identity marks; <strong>collapsed_responsive_variant</strong> and <strong>filtered_inline_svg</strong> rows document assets intentionally excluded before ranking.</p><div class="scroll"><table><thead><tr><th>Inventory</th><th>Batch</th><th>Batch rank</th><th>Final rank</th><th>Text status</th><th>Region</th><th>Discovery source</th><th>Asset</th><th>Page</th><th>Element metadata</th><th>Semantic ancestry</th><th>Error</th></tr></thead><tbody>${tableRows}</tbody></table></div></section>`;
@@ -3216,17 +3502,89 @@ function formatTokenUsage(usage: LogoTokenUsage): string {
 
 async function main(): Promise<void> {
   const options = parseOptions(process.argv.slice(2));
+  const sampleInstitutions = options.sample ? await loadSample(options.sample) : null;
   configureOutputDirectory(
     options.aiProvider,
     options.aiModel,
     options.aiPromptMode,
+    options.sample,
   );
   if (options.aiProvider === "openai") await loadRepositoryEnv();
+  const comparisonRoot = path.join(OUTPUT_DIR, "shortlists");
   if (options.resetReview) {
+    if (options.compareShortlists) setReviewDirectory(comparisonRoot);
     await resetReview(options);
     return;
   }
 
+  const modes: ShortlistMode[] = options.compareShortlists ? ["semantic", "visual"] : ["semantic"];
+  if (options.compareShortlists && !options.renderReview) {
+    for (const mode of modes) {
+      setReviewDirectory(path.join(comparisonRoot, mode));
+      if ((await readManifestRows()).length > 0) {
+        throw new Error("This comparison already has results. Use --compare-shortlists --reset-review --yes for a fresh paired run.");
+      }
+    }
+  }
+  const limiter = new HostLimiter(options.perHostDelayMs);
+  const renderer = new RenderedBranding();
+  const browserQueue = new WorkQueue(2);
+  const render = (institution: Institution, discovery: InstitutionDiscovery): Promise<void> =>
+    addRenderedDiscovery(institution, discovery, renderer, browserQueue, Math.max(options.timeoutMs, 7_500));
+  const collect = async (institution: Institution): Promise<InstitutionDiscovery> => {
+    const discovery = await discoverInstitution(institution, options, limiter);
+    const strongHomepageBranding = normalBrandingCandidates([...discovery.candidates.values()], discovery.rootUrl)
+      .some((candidate) => candidate.sourcePageUrl === discovery.rootUrl && candidate.qualification === "strong");
+    if (options.compareShortlists || !strongHomepageBranding) await render(institution, discovery);
+    return discovery;
+  };
+  const cached = new Map<string, Promise<InstitutionDiscovery>>();
+  const discover = (institution: Institution): Promise<InstitutionDiscovery> => {
+    if (!options.compareShortlists) return collect(institution);
+    const pending = cached.get(institution.id) ?? collect(institution);
+    cached.set(institution.id, pending);
+    return pending;
+  };
+  try {
+    const reports = [];
+    for (const mode of modes) {
+      if (options.compareShortlists) setReviewDirectory(path.join(comparisonRoot, mode));
+      reports.push(await runEvaluation(options, sampleInstitutions, limiter, mode, discover, render));
+    }
+    if (options.compareShortlists) {
+      const [semantic, visual] = reports;
+      await writeComparison(comparisonRoot, semantic, visual);
+    }
+  } finally {
+    await renderer.close();
+  }
+}
+
+type EvaluationReport = { rows: ReviewRow[]; retrieval: RetrievalReviewRow[] };
+
+async function writeComparison(directory: string, semantic: EvaluationReport, visual: EvaluationReport): Promise<void> {
+  const schools = new Map([...semantic.rows, ...visual.rows].map((row) => [row.institution_id, row.institution_name]));
+  const columns = ["school", ...["semantic", "visual"].flatMap((mode) =>
+    ["discovered", "shown", "approved", "chosen_asset"].map((field) => `${mode}_${field}`))];
+  const lines = [...schools].map(([id, name]) => [name, ...[semantic, visual].flatMap((report) => {
+    const retrieval = report.retrieval.filter((row) => row.institution_id === id && /^\d+$/.test(row.inventory_index));
+    const selected = report.rows.find((row) => row.institution_id === id && row.candidate_rank && row.candidate_rank === row.ai_choice);
+    return [retrieval.length, retrieval.filter((row) => row.shown_to_vision === "true").length,
+      selected ? isAutoSelected(selected) : false, selected?.candidate_url ?? ""];
+  })].map(csvValue).join(","));
+  const output = path.join(directory, "comparison.csv");
+  await writeFile(output, `\uFEFF${[columns.join(","), ...lines].join("\r\n")}\r\n`, "utf8");
+  console.log(`Shortlist comparison: ${output}`);
+}
+
+async function runEvaluation(
+  options: Options,
+  sampleInstitutions: Institution[] | null,
+  limiter: HostLimiter,
+  mode: ShortlistMode,
+  discover: (institution: Institution) => Promise<InstitutionDiscovery>,
+  render: (institution: Institution, discovery: InstitutionDiscovery) => Promise<void>,
+): Promise<EvaluationReport> {
   await ensureOutput();
   const existingRows = await readManifestRows();
   const existingRetrievalRows = await readRetrievalRows();
@@ -3237,7 +3595,7 @@ async function main(): Promise<void> {
     console.log(`Visual review: ${REVIEW_HTML}`);
     console.log(`Text retrieval CSV: ${RETRIEVAL_CSV}`);
     console.log(`Text retrieval audit: ${RETRIEVAL_HTML}`);
-    return;
+    return { rows: existingRows, retrieval: existingRetrievalRows };
   }
   const selector = !options.aiEnabled
     ? null
@@ -3269,13 +3627,16 @@ async function main(): Promise<void> {
   const institutions = await selectInstitutions(
     options,
     processedIds(existingRows, options.refreshFailed),
+    sampleInstitutions,
   );
   if (institutions.length === 0) {
     console.log("No eligible schools remain for evaluation.");
-    return;
+    return { rows: existingRows, retrieval: existingRetrievalRows };
   }
 
   console.log("Website logo evaluation");
+  if (options.sample) console.log(`Sample: ${options.sample}`);
+  if (options.compareShortlists) console.log(`Shortlist: ${mode}`);
   console.log(`Seed: ${options.seed}`);
   console.log(`Schools selected: ${institutions.length}`);
   console.log("Output files:");
@@ -3287,7 +3648,6 @@ async function main(): Promise<void> {
     console.log(
       "Apply mode: accepted AI selections will be uploaded to remote R2 and recorded in remote D1.",
     );
-  const limiter = new HostLimiter(options.perHostDelayMs);
   const aiQueue = selector ? new WorkQueue(options.aiConcurrency) : null;
   let completed = 0;
   const batches = await mapLimit(
@@ -3300,6 +3660,9 @@ async function main(): Promise<void> {
         limiter,
         selector,
         aiQueue,
+        mode,
+        discover,
+        render,
       );
       completed += 1;
       const timing = result.timings;
@@ -3396,6 +3759,7 @@ async function main(): Promise<void> {
   } else {
     console.log("No D1 or R2 changes were made.");
   }
+  return { rows: [...existingRows, ...rows], retrieval: [...existingRetrievalRows, ...retrievalRows] };
 }
 
 main().catch((error: unknown) => {

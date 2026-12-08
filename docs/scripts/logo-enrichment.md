@@ -34,11 +34,10 @@ Ollama remains the default. To use the hosted OpenAI API instead, create a repos
 Copy-Item .env.example .env
 ```
 
-OpenAI mode uses the exact same two-stage retrieval and visual-verification prompts, candidate metadata, confidence threshold, and 320px model-only WebP previews as Ollama. It defaults to the low-cost `gpt-5.4-nano` model. Override the model when comparing quality:
+OpenAI mode defaults to `gpt-6-luna` for both text ranking and visual verification. These requests use `reasoning.effort: "none"` to keep the output token budget available for the structured result. Use `--ai-model` to compare another model across both stages.
 
 ```powershell
 npm run logos:scrape -- --ai-provider openai --limit 20 --seed logo-eval-001
-npm run logos:scrape -- --ai-provider openai --ai-model gpt-5.4-mini --limit 20 --seed logo-eval-001
 ```
 
 OpenAI runs are evaluation-only and cannot be used with `--apply`. Their manifest, previews, review CSV/HTML, and retrieval audit are written under `data/logos/openai/<model>/`; standard Ollama runs continue using `data/logos/`. This keeps each tested OpenAI model separate from the local Ollama output without a combined comparison mode.
@@ -51,16 +50,43 @@ The console reports actual OpenAI input, output, and cached-input tokens separat
 
 ```powershell
 # Standard baseline
-npm run logos:scrape -- --ai-provider openai --ai-model gpt-5.4-mini --limit 20 --seed logo-eval-004
+npm run logos:scrape -- --ai-provider openai --limit 20 --seed logo-eval-004
 
 # Isolated token-optimized comparison
-npm run logos:scrape -- --ai-provider openai --ai-model gpt-5.4-mini --ai-prompt-mode token-optimized --limit 20 --seed logo-eval-004
+npm run logos:scrape -- --ai-provider openai --ai-prompt-mode token-optimized --limit 20 --seed logo-eval-004
 
-Invoke-Item .\data\logos\openai\gpt-5.4-mini\logo-review.html
-Invoke-Item .\data\logos\openai\gpt-5.4-mini\token-optimized\logo-review.html
+Invoke-Item .\data\logos\openai\gpt-6-luna\logo-review.html
+Invoke-Item .\data\logos\openai\gpt-6-luna\token-optimized\logo-review.html
 ```
 
 ## Evaluation run
+
+Use `--sample boston-st-louis` to evaluate a fixed set of 25 schools from [the sample file](../../scripts/logos/samples/boston-st-louis.json). The file supplies the URLs directly, so the sample can include schools outside the catalog. The command evaluates the full list by default. Named samples use their name as the seed unless you pass `--seed`.
+
+```powershell
+npm run logos:scrape -- --ai-provider openai --ai-prompt-mode token-optimized --sample boston-st-louis
+$reviewDir = '.\data\logos\samples\boston-st-louis\openai\gpt-6-luna\token-optimized'
+Invoke-Item "$reviewDir\logo-review.html"
+Invoke-Item "$reviewDir\logo-retrieval-review.html"
+```
+
+To reevaluate the sample with the same model and prompt mode, first run the same command with `--reset-review --yes` appended. This clears the reports and previews for that named sample and model combination.
+
+### Compare semantic and visual shortlists
+
+For each school, the paired test collects one inventory of static and rendered assets. The semantic run ranks that inventory using DOM context and text signals. The visual run shortlists rendered candidates by on-page position and size. Both use the same visual model and prompt. Each produces a logo review and a retrieval audit, and `comparison.csv` records how many candidates were discovered and shown to the model, plus the model's choice for each school.
+
+```powershell
+npm run logos:scrape -- --ai-provider openai --ai-prompt-mode token-optimized --sample boston-st-louis --compare-shortlists
+$reviewDir = '.\data\logos\samples\boston-st-louis\openai\gpt-6-luna\token-optimized\shortlists'
+Invoke-Item "$reviewDir\semantic\logo-review.html"
+Invoke-Item "$reviewDir\visual\logo-review.html"
+Invoke-Item "$reviewDir\comparison.csv"
+```
+
+For a fresh paired test, first run that scraper command with `--reset-review --yes` appended. The comparison reset clears the `shortlists` folder for this sample and model.
+
+Rendered discovery uses headless Chromium, Edge, or Chrome in a fresh browser context. It checks desktop and mobile viewports for visible branding, including backgrounds, masks, and pseudo-elements. With a normal run, it is used when strong homepage branding is missing or the first pass fails. Source files are used for logo candidates. Crops of styled elements can appear as review evidence.
 
 From the repository root, reset prior local evaluation artifacts, evaluate a random balanced sample of 20 schools, and open the visual review:
 
@@ -75,7 +101,9 @@ The visual page shows the AI's one school-level choice and confidence once, then
 
 `data/logos/logo-retrieval-review.html` and `data/logos/logo-retrieval-review.csv` are the first-stage text-ranking audit for Ollama runs. OpenAI runs use the corresponding paths under `data/logos/openai/<model>/`. They list every discovered DOM asset, its element metadata and semantic ancestry, its batch rank, and whether the text model handed it to visual evaluation. Use them to tell whether a missing logo was never discovered or was excluded by the text-ranking layer. They do not make a claim that an asset is a logo.
 
-The scraper handles structured attributes such as Finalsite's `data-image-sizes` as JSON asset descriptors rather than as `srcset`; the audit therefore links to the actual asset URL. Favicons and web-manifest icons are shown as `deferred_favicon` and do not compete with ordinary assets in text ranking. They are used only as a dedicated second visual pass when normal page assets do not produce an approved selection. A favicon must still be judged as a distinctive institutional monogram, seal, crest, or branding mark; generic browser, vendor, and UI icons remain ineligible.
+The scraper reserves visual review slots for branding in home links, headers, and footers, even when the text model omits the assets. It renders both same-document and external SVG symbols, and the audit records conversion failures. If the first pass finds no usable branding, the scraper tries up to five more ordinary candidates before evaluating favicons. The review keeps candidates from earlier passes.
+
+The scraper handles structured attributes such as Finalsite's `data-image-sizes` as JSON asset descriptors rather than as `srcset`; the audit therefore links to the actual asset URL. Favicons and web-manifest icons are deferred during text ranking. In the fallback pass, the scraper groups recognizable size variants and prefers vectors or larger raster sources. A raster favicon needs both native dimensions to be at least 128 pixels for automatic approval. Smaller icons can still appear in the review. The model checks whether the icon is an institutional mark.
 
 Responsive CDN renditions of the same versioned source image are collapsed before text ranking, downloading, and visual evaluation. Each HTML `<picture>` or `srcset` visual slot is also reduced to one representative candidate—preferring the largest declared source-set width—before it reaches the text model. Collapsed alternatives remain visible in the retrieval audit with status `collapsed_responsive_variant`.
 

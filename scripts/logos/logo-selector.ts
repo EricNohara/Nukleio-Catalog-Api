@@ -2,6 +2,8 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 
+export const OPENAI_LUNA_MODEL = "gpt-6-luna";
+
 export type LogoSelectorCandidate = {
   index: number;
   previewPath: string;
@@ -515,6 +517,10 @@ export class OpenAILogoSelector implements LogoSelector {
           model: this.model,
           input: request.input,
           max_output_tokens: request.maxOutputTokens,
+          // Keep Luna's small output budget available for the structured result.
+          ...(this.model === OPENAI_LUNA_MODEL
+            ? { reasoning: { effort: "none" } }
+            : {}),
           ...(request.promptCacheKey
             ? { prompt_cache_key: request.promptCacheKey }
             : {}),

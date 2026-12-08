@@ -1,0 +1,177 @@
+[
+  {
+    "name": "Boston University",
+    "category": "college",
+    "city": "Boston",
+    "state": "MA",
+    "website": "https://www.bu.edu/"
+  },
+  {
+    "name": "Boston College",
+    "category": "college",
+    "city": "Chestnut Hill",
+    "state": "MA",
+    "website": "https://www.bc.edu/"
+  },
+  {
+    "name": "MICDS",
+    "category": "high_school",
+    "city": "Saint Louis",
+    "state": "MO",
+    "website": "https://www.micds.org/"
+  },
+  {
+    "name": "John Burroughs School",
+    "category": "high_school",
+    "city": "Saint Louis",
+    "state": "MO",
+    "website": "https://www.jburroughs.org/"
+  },
+  {
+    "name": "Chaminade College Preparatory School",
+    "category": "high_school",
+    "city": "Saint Louis",
+    "state": "MO",
+    "website": "https://www.chaminade-stl.org/"
+  },
+  {
+    "name": "Harvard University",
+    "category": "college",
+    "city": "Cambridge",
+    "state": "MA",
+    "website": "https://www.harvard.edu/"
+  },
+  {
+    "name": "Massachusetts Institute of Technology",
+    "category": "college",
+    "city": "Cambridge",
+    "state": "MA",
+    "website": "https://web.mit.edu/"
+  },
+  {
+    "name": "Stanford University",
+    "category": "college",
+    "city": "Stanford",
+    "state": "CA",
+    "website": "https://www.stanford.edu/"
+  },
+  {
+    "name": "Yale University",
+    "category": "college",
+    "city": "New Haven",
+    "state": "CT",
+    "website": "https://www.yale.edu/"
+  },
+  {
+    "name": "Princeton University",
+    "category": "college",
+    "city": "Princeton",
+    "state": "NJ",
+    "website": "https://www.princeton.edu/"
+  },
+  {
+    "name": "Columbia University in the City of New York",
+    "category": "college",
+    "city": "New York",
+    "state": "NY",
+    "website": "https://www.columbia.edu/"
+  },
+  {
+    "name": "Cornell University",
+    "category": "college",
+    "city": "Ithaca",
+    "state": "NY",
+    "website": "https://www.cornell.edu/"
+  },
+  {
+    "name": "Duke University",
+    "category": "college",
+    "city": "Durham",
+    "state": "NC",
+    "website": "https://www.duke.edu/"
+  },
+  {
+    "name": "University of Notre Dame",
+    "category": "college",
+    "city": "Notre Dame",
+    "state": "IN",
+    "website": "https://www.nd.edu/"
+  },
+  {
+    "name": "Brown University",
+    "category": "college",
+    "city": "Providence",
+    "state": "RI",
+    "website": "https://www.brown.edu/"
+  },
+  {
+    "name": "University of Pennsylvania",
+    "category": "college",
+    "city": "Philadelphia",
+    "state": "PA",
+    "website": "https://www.upenn.edu/"
+  },
+  {
+    "name": "Northwestern University",
+    "category": "college",
+    "city": "Evanston",
+    "state": "IL",
+    "website": "https://www.northwestern.edu/"
+  },
+  {
+    "name": "University of Chicago",
+    "category": "college",
+    "city": "Chicago",
+    "state": "IL",
+    "website": "https://www.uchicago.edu/"
+  },
+  {
+    "name": "University of Michigan-Ann Arbor",
+    "category": "college",
+    "city": "Ann Arbor",
+    "state": "MI",
+    "website": "https://umich.edu/"
+  },
+  {
+    "name": "University of California-Los Angeles",
+    "category": "college",
+    "city": "Los Angeles",
+    "state": "CA",
+    "website": "https://www.ucla.edu/"
+  },
+  {
+    "name": "University of California-Berkeley",
+    "category": "college",
+    "city": "Berkeley",
+    "state": "CA",
+    "website": "https://www.berkeley.edu/"
+  },
+  {
+    "name": "University of Southern California",
+    "category": "college",
+    "city": "Los Angeles",
+    "state": "CA",
+    "website": "https://www.usc.edu/"
+  },
+  {
+    "name": "New York University",
+    "category": "college",
+    "city": "New York",
+    "state": "NY",
+    "website": "https://www.nyu.edu/"
+  },
+  {
+    "name": "Washington University in St Louis",
+    "category": "college",
+    "city": "St. Louis",
+    "state": "MO",
+    "website": "https://washu.edu/"
+  },
+  {
+    "name": "The University of Texas at Austin",
+    "category": "college",
+    "city": "Austin",
+    "state": "TX",
+    "website": "https://www.utexas.edu/"
+  }
+]
