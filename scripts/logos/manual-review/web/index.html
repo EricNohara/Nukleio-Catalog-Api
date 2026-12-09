@@ -10,6 +10,10 @@
 <body>
   <header class="topbar">
     <a class="title" href="/">School logo review</a>
+    <div id="publish-meter" class="publish-meter" hidden>
+      <span id="publish-meter-text" role="status"></span>
+      <progress id="publish-progress" value="0" max="1" aria-label="Background publishing progress"></progress>
+    </div>
     <div class="toolbar">
       <label class="view-setting">Theme
         <select id="theme">
@@ -86,8 +90,12 @@
             </div>
             <span id="copy-status" class="sr-only" aria-live="polite"></span>
           </div>
+          <div id="research-controls" class="research-controls" hidden>
+            <label><input id="auto-research" type="checkbox" checked> Auto-open research tabs when images are unavailable</label>
+            <button id="open-research">Open research tabs</button>
+          </div>
           <div id="drop-zone" class="drop-zone" tabindex="0" aria-label="Paste or drop an image">
-            <div><strong>Paste or drop an image</strong><span class="muted">Copy an image or its address and paste it here.</span></div>
+            <div><strong>Paste or drop an image</strong><span id="upload-hint" class="muted" aria-live="polite">Copy an image or its address and paste it here.</span></div>
             <button id="upload-button">Upload image</button>
             <input type="file" id="upload" accept="image/*,.ico,.svg" hidden>
           </div>
@@ -111,7 +119,6 @@
           <div id="asset-grid" class="asset-grid"></div>
           <p id="asset-notes" class="muted asset-notes" hidden></p>
           <div class="asset-actions">
-            <button id="show-more" hidden>Show more images</button>
             <button id="crawl-more" hidden>Scan more pages</button>
           </div>
         </section>
@@ -129,7 +136,11 @@
         <option value="dark">Charcoal</option>
       </select>
     </label>
-    <div class="dialog-actions"><a id="original" target="_blank" rel="noopener noreferrer">Open source ↗</a><button id="choose-preview" class="primary">Use this logo</button></div>
+    <div class="dialog-actions">
+      <a id="original" target="_blank" rel="noopener noreferrer">Open source ↗</a>
+      <span id="confirm-keys" class="muted" hidden><kbd>Enter</kbd> to use · <kbd>Esc</kbd> to cancel</span>
+      <button id="choose-preview" class="primary">Use this logo</button>
+    </div>
   </dialog>
 </body>
 </html>

@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "School Logo Review",
+  "version": "1.0.0",
+  "description": "Open logo research tabs and send a selected image to the local review app.",
+  "permissions": ["contextMenus", "storage"],
+  "background": {
+    "service_worker": "service-worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://127.0.0.1/*"],
+      "js": ["bridge.js"],
+      "run_at": "document_start"
+    }
+  ]
+}

@@ -57,6 +57,7 @@ export function createReviewServer(review: Review) {
       const url = new URL(request.url, origin);
       const school = url.searchParams.get("school") ?? "";
       const batch = url.searchParams.get("batch") ?? "";
+      const staged = url.searchParams.get("staged") ?? "";
       if (request.method === "GET") {
         const file = files.get(url.pathname);
         if (file) return output(response, 200, file[1], readFileSync(path.join(import.meta.dirname, "web", file[0])));
@@ -67,6 +68,7 @@ export function createReviewServer(review: Review) {
           return output(response, 200, "image/webp", await review.image(school, asset, url.searchParams.has("full")));
         }
         if (url.pathname === "/api/selected") return output(response, 200, "image/webp", review.selected(school));
+        if (url.pathname === "/api/staged") return output(response, 200, "image/webp", review.stagedImage(school, batch, staged));
       } else if (request.method === "POST") {
         if (request.headers.origin !== origin || request.headers["x-logo-review"] !== "1") {
           throw new ReviewError(403, "Use the review app to make changes.");
@@ -74,9 +76,16 @@ export function createReviewServer(review: Review) {
         if (url.pathname === "/api/select") {
           const asset = url.searchParams.get("asset");
           if (asset) await review.select(school, batch, { asset });
-          else if (request.headers["content-type"]?.startsWith("text/plain")) {
-            await review.select(school, batch, { url: (await body(request, 17 * 1024 * 1024)).toString().trim() });
-          } else await review.select(school, batch, { upload: await body(request, IMAGE_LIMIT) });
+          else if (staged) await review.select(school, batch, { staged });
+          else throw new ReviewError(422, "Choose a website image or preview your upload first.");
+        } else if (url.pathname === "/api/stage") {
+          const input = request.headers["content-type"]?.startsWith("text/plain")
+            ? { url: (await body(request, 17 * 1024 * 1024)).toString().trim(), referer: url.searchParams.get("referer") ?? undefined }
+            : { upload: await body(request, IMAGE_LIMIT) };
+          return json(response, { staged: await review.stageImage(school, batch, input) });
+        } else if (url.pathname === "/api/discard-staged") {
+          review.discardStaged(school, batch, staged);
+          return json(response, null);
         } else if (url.pathname === "/api/no-logo") review.setNoLogo(school, batch);
         else if (url.pathname === "/api/finish-later") review.finishLater(school, batch);
         else if (url.pathname === "/api/clear") review.clear(school, batch);

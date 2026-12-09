@@ -2,7 +2,7 @@ import { load } from "cheerio";
 import { createHash } from "node:crypto";
 import { lookup } from "node:dns/promises";
 import { BlockList, isIP } from "node:net";
-import type { Browser, Page } from "playwright-core";
+import type { Browser, Page, Response } from "playwright-core";
 import { launchChromium } from "../rendered-branding.js";
 import {
   elementAssetUrls, elementMetadata, HostLimiter, institutionMatchScore, isSignInPage, materializeInlineSvg,
@@ -15,6 +15,9 @@ const IMAGE_EXTENSION = /\.(?:avif|bmp|gif|heic|ico|jpe?g|jxl|png|svgz?|tiff?|we
 const ASSET_EXTENSION = /\.(?:css|js|json|pdf|docx?|xlsx?|pptx?|zip|ics|rss|xml|mp[34]|m4[av]|mov|webm|woff2?)(?:[?#]|$)/i;
 const CSS_URL = /url\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*?))\s*\)/gi;
 const PAGE_TIMEOUT = 6_000;
+const BROWSER_IMAGE_LIMIT = 24;
+const BROWSER_IMAGE_BYTES = 4 * 1024 * 1024;
+const CONNECTION_ERROR = /\b(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|ERR_CONNECTION_(?:REFUSED|RESET|CLOSED|TIMED_OUT)|ERR_TIMED_OUT|ERR_SSL_(?:PROTOCOL_ERROR|VERSION_OR_CIPHER_MISMATCH|WRONG_VERSION_NUMBER))\b/;
 export const PAGE_BUDGET = 24;
 const blocked = new BlockList();
 for (const [address, bits] of [
@@ -44,7 +47,11 @@ export type Inventory = {
   visited: Set<string>;
   resources: Set<string>;
   assets: Map<string, Asset>;
+  browserImages: Map<string, Buffer>;
 };
+
+type CrawledPage = { url: string; status: number; stylesheets: string[] };
+type RenderedCrop = { index: number; metadata: string; ancestry: string };
 
 export function newInventory(school: School): Inventory {
   const root = normalizeUrl(school.website ?? "");
@@ -54,8 +61,14 @@ export function newInventory(school: School): Inventory {
   if (social) notes.add("This record links to a social profile. Open it in your browser or search for a logo.");
   return {
     status: root && !social ? "waiting" : "manual", root, pages: 0, notes,
-    pending: new Set(root && !social ? [root] : []), visited: new Set(), resources: new Set(), assets: new Map(),
+    pending: new Set(root && !social ? [root] : []), visited: new Set(), resources: new Set(), assets: new Map(), browserImages: new Map(),
   };
+}
+
+function connectionFailed(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const detail = "code" in error && typeof error.code === "string" ? error.code : error.message.split("\n", 1)[0];
+  return CONNECTION_ERROR.test(detail) || connectionFailed(error.cause);
 }
 
 function isSocial(url: string): boolean {
@@ -106,7 +119,7 @@ class PublicWeb {
     return result;
   }
 
-  async read(value: string, maximum: number, referer?: string, root?: string): Promise<{ url: string; type: string; bytes: Buffer }> {
+  async read(value: string, maximum: number, referer?: string, root?: string): Promise<{ url: string; status: number; type: string; bytes: Buffer }> {
     let url = value;
     const signal = AbortSignal.timeout(PAGE_TIMEOUT);
     for (let redirects = 0; redirects <= 5; redirects++) {
@@ -120,14 +133,14 @@ class PublicWeb {
       const type = response.headers.get("content-type") ?? "";
       if (!response.ok || !response.body || Number(response.headers.get("content-length")) > maximum) {
         await response.body?.cancel();
-        throw new Error(response.ok ? "Resource exceeds the download limit." : `HTTP ${response.status}`);
+        throw new Error(response.ok ? `Resource at ${url} exceeds the download limit.` : `HTTP ${response.status} at ${url}`);
       }
       const reader = response.body.getReader();
       const chunks: Uint8Array[] = [];
       let size = 0;
       for (;;) {
         const { value: chunk, done } = await reader.read();
-        if (done) return { url, type, bytes: Buffer.concat(chunks, size) };
+        if (done) return { url, status: response.status, type, bytes: Buffer.concat(chunks, size) };
         size += chunk.byteLength;
         if (size > maximum) {
           await reader.cancel();
@@ -256,7 +269,7 @@ export class Discovery {
     await (await this.browser?.catch(() => null))?.close();
   }
 
-  async crawl(school: School, inventory: Inventory, budget: number, reviewing: () => boolean): Promise<void> {
+  async crawl(school: School, inventory: Inventory, budget: number, reviewing: () => boolean, onAssets?: () => void): Promise<void> {
     inventory.status = "crawling";
     let attempts = 0;
     try {
@@ -268,14 +281,27 @@ export class Discovery {
         const entry = inventory.visited.size === 0;
         inventory.visited.add(key);
         attempts++;
+        let attempted = url;
         try {
-          const documents = await this.hosts.run(url, () => this.render(url, inventory, school, entry));
+          const page = await this.hosts.run(url, async () => {
+            try {
+              return await this.render(url, inventory, school, entry, onAssets);
+            } catch (error) {
+              if (!entry || !url.startsWith("https:") || /^[a-z][a-z\d+.-]*:\/\//i.test(school.website?.trim() ?? "") || !connectionFailed(error)) throw error;
+              const alternative = new URL(url);
+              alternative.protocol = "http:";
+              attempted = alternative.href;
+              inventory.notes.add(`HTTPS connection failed at ${url}. Tried ${attempted}.`);
+              return this.render(attempted, inventory, school, entry, onAssets);
+            }
+          });
           inventory.pages++;
-          for (const [page, html] of documents) {
-            await this.styles(collectPage(inventory, school, page, html), inventory, school, page);
-          }
+          if (url !== attempted) inventory.notes.add(`Loaded ${page.url} (HTTP ${page.status}).`);
+          onAssets?.();
+          await this.styles(page.stylesheets, inventory, school, page.url);
+          onAssets?.();
         } catch (error) {
-          inventory.notes.add(entry ? `Website unavailable for collection. ${message(error)}` : "Some linked pages could not be opened.");
+          inventory.notes.add(entry ? `Website unavailable for collection. Tried ${attempted}. ${message(error)}` : "Some linked pages could not be opened.");
         }
       }
     } finally {
@@ -283,14 +309,14 @@ export class Discovery {
     }
   }
 
-  private async render(url: string, inventory: Inventory, school: School, entry: boolean): Promise<Array<[string, string]>> {
+  private async render(url: string, inventory: Inventory, school: School, entry: boolean, onAssets?: () => void): Promise<CrawledPage> {
     const browser = await (this.browser ??= launchChromium().catch(() => null));
     if (!browser) {
       inventory.notes.add("Rendered graphics require Chromium, Edge, or Chrome. HTML images are still available.");
       const response = await this.web.read(url, 4 * 1024 * 1024, undefined, entry ? undefined : inventory.root!);
       this.usePage(response.url, inventory, entry);
       if (!/html/i.test(response.type)) throw new Error("The address did not return an HTML page.");
-      return [[response.url, response.bytes.toString("utf8")]];
+      return { url: response.url, status: response.status, stylesheets: collectPage(inventory, school, response.url, response.bytes.toString("utf8")) };
     }
     if (!(await this.web.allowed(url))) throw new Error("The website could not be reached.");
     const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, serviceWorkers: "block", acceptDownloads: false });
@@ -304,29 +330,69 @@ export class Discovery {
         else await route.continue();
       });
       await context.routeWebSocket("**/*", (socket) => socket.close());
-      const resources = new Set<string>();
-      page.on("response", (response) => {
-        if (response.ok() && response.request().resourceType() === "image") resources.add(response.url());
+      const resources = new Map<string, Response>();
+      page.on("requestfinished", (request) => {
+        const response = request.existingResponse();
+        if (!response?.ok() || request.resourceType() !== "image") return;
+        for (let source = request as typeof request | null; source; source = source.redirectedFrom()) {
+          const url = normalizeUrl(source.url());
+          if (url) resources.set(url, response);
+        }
       });
       const response = await page.goto(url, { waitUntil: "domcontentloaded", timeout: PAGE_TIMEOUT });
       const resolved = page.url();
+      if (!response?.ok()) throw new Error(`HTTP ${response?.status() ?? "error"} at ${resolved}`);
       this.usePage(resolved, inventory, entry);
-      if (!response?.ok()) throw new Error(`HTTP ${response?.status() ?? "error"}`);
       const original = await response.text().catch(() => "");
       await page.waitForLoadState("load", { timeout: 850 }).catch(() => {});
-      const documents: Array<[string, string]> = [[resolved, original], [resolved, await page.content()]];
-      await this.renderedAssets(page, inventory, school, resolved).catch(() => {
+      const stylesheets = [original, await page.content()].flatMap((html) => collectPage(inventory, school, resolved, html));
+      const desktop = await this.renderedAssets(page, inventory, school, resolved).catch(() => {
         inventory.notes.add("Some rendered graphics could not be captured.");
+        return [];
       });
+      const publishLoadedImages = async () => {
+        for (const url of resources.keys()) addAsset(inventory, school, resolved, "loaded image", "", "", { url });
+        await this.rememberBrowserImages(inventory, resources);
+        onAssets?.();
+      };
+      await publishLoadedImages();
+      await this.captureElements(page, inventory, school, resolved, desktop);
       if (entry) {
         await page.setViewportSize({ width: 390, height: 844 });
-        await this.renderedAssets(page, inventory, school, resolved).catch(() => {});
+        const mobile = await this.renderedAssets(page, inventory, school, resolved).catch(() => []);
+        await publishLoadedImages();
+        await this.captureElements(page, inventory, school, resolved, mobile);
       }
-      for (const asset of resources) addAsset(inventory, school, resolved, "loaded image", "", "", { url: asset });
-      return documents;
+      return { url: resolved, status: response.status(), stylesheets };
     } finally {
       await context.close();
     }
+  }
+
+  private async rememberBrowserImages(inventory: Inventory, responses: Map<string, Response>): Promise<void> {
+    const ranked = [...inventory.assets.values()].filter(({ url }) => url && (responses.has(url) || inventory.browserImages.has(url)))
+      .sort((left, right) => right.rank - left.rank);
+    const kept = new Map<string, Buffer>();
+    let remaining = BROWSER_IMAGE_BYTES;
+    for (const { url } of ranked) {
+      if (kept.size >= BROWSER_IMAGE_LIMIT || !remaining) break;
+      if (!url) continue;
+      let bytes = inventory.browserImages.get(url);
+      if (!bytes) {
+        const response = responses.get(url)!;
+        try {
+          const size = (await response.request().sizes()).responseBodySize;
+          if (size <= 0 || size > remaining) continue;
+          bytes = await response.body();
+        } catch {
+          continue;
+        }
+      }
+      if (bytes.length > remaining || !bytes.length) continue;
+      kept.set(url, bytes);
+      remaining -= bytes.length;
+    }
+    inventory.browserImages = kept;
   }
 
   private usePage(url: string, inventory: Inventory, entry: boolean): void {
@@ -356,7 +422,7 @@ export class Discovery {
     }));
   }
 
-  private async renderedAssets(page: Page, inventory: Inventory, school: School, url: string): Promise<void> {
+  private async renderedAssets(page: Page, inventory: Inventory, school: School, url: string): Promise<RenderedCrop[]> {
     const entries = await page.evaluate(() => {
       const results: Array<{ urls: string[]; png: string | null; metadata: string; ancestry: string; crop: boolean; index: number }> = [];
       const elements = [...document.querySelectorAll("*")];
@@ -379,7 +445,8 @@ export class Discovery {
         const composed = element instanceof HTMLCanvasElement || style.maskImage !== "none" || style.clipPath !== "none" ||
           [style, ...pseudo].some((css) => css.backgroundImage.includes("gradient(") ||
             (css !== style && !["normal", "none", '""'].includes(css.content) && !css.content.startsWith("url("))) ||
-          (element instanceof HTMLElement && !element.querySelector("img, svg") && /\b(?:logo|wordmark|logotype|brand-mark)\b/i.test(meta));
+          (element instanceof HTMLElement && !urls.length && !element.matches("img, picture, input[type=image]") &&
+            !element.querySelector("img, svg") && /\b(?:logo|wordmark|logotype|brand-mark)\b/i.test(meta));
         const crop = visible && !png && composed && box.width <= 1600 && box.height <= 1000;
         if (crop) element.setAttribute("data-nukleio-capture", String(index));
         if (urls.length || png || crop) results.push({ urls, png, metadata: meta, ancestry: `${home ? "home-link " : ""}${landmark?.tagName.toLowerCase() ?? ""}`, crop, index });
@@ -390,7 +457,12 @@ export class Discovery {
       for (const asset of [...item.urls, item.png]) {
         if (asset) addAsset(inventory, school, url, "rendered image", item.metadata, item.ancestry, { url: asset });
       }
-      if (!item.crop) continue;
+    }
+    return entries.filter((item) => item.crop);
+  }
+
+  private async captureElements(page: Page, inventory: Inventory, school: School, url: string, crops: RenderedCrop[]): Promise<void> {
+    for (const item of crops) {
       const image = await page.locator(`[data-nukleio-capture="${item.index}"]`).screenshot({ timeout: 700, animations: "disabled" }).catch(() => null);
       if (image) addAsset(inventory, school, url, "rendered element", item.metadata, item.ancestry, { image });
     }

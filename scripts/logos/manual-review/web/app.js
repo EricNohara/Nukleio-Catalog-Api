@@ -1,7 +1,8 @@
 const byId = (id) => document.getElementById(id);
 const $ = Object.fromEntries([...document.querySelectorAll("[id]")].map((node) => [node.id, node]));
-const pageSize = 36;
 const shownAssets = new Set();
+const failedAssets = new Set();
+const researchPreference = "logo-review:auto-research";
 const sample = document.createElement("canvas");
 const pixels = sample.getContext("2d", { willReadFrequently: true });
 const linear = Array.from({ length: 256 }, (_, channel) => {
@@ -19,8 +20,11 @@ let mutationVersion = 0;
 let queueSignature = "";
 let publishLogSignature = "";
 let failureSignature = "";
-let previewAsset;
+let previewSelection;
 let dragging = 0;
+let extensionConnected = false;
+let researchSchool;
+let receivingResearch = false;
 
 const fieldLabels = {
   id: "Record ID", source: "Source", source_id: "Source ID", name: "School", normalized_name: "Normalized name",
@@ -39,6 +43,12 @@ async function api(action, params, options) {
   const value = await response.json();
   if (!response.ok) throw new Error(value.error || "The request could not be completed.");
   return value;
+}
+
+function postOptions(body) {
+  const headers = { "X-Logo-Review": "1" };
+  if (typeof body === "string") headers["Content-Type"] = "text/plain;charset=UTF-8";
+  return { method: "POST", headers, body };
 }
 
 function element(name, className, text) {
@@ -116,7 +126,7 @@ function syncControls() {
   const rows = state?.batch?.schools ?? [];
   const complete = rows.length > 0 && rows.every((school) => school.decision);
   $.publish.disabled = busy || !complete;
-  for (const id of ["no-logo", "finish-later", "resume-batch", "publish-ready", "upload-button", "clear", "crawl-more", "retry", "choose-preview"]) byId(id).disabled = busy;
+  for (const id of ["no-logo", "finish-later", "resume-batch", "publish-ready", "upload-button", "clear", "crawl-more", "retry", "choose-preview", "open-research"]) byId(id).disabled = busy;
   $.workspace.setAttribute("aria-busy", String(busy));
 }
 
@@ -131,6 +141,17 @@ function renderPublishing() {
   const step = current ? `${current.step} · ${current.name}` : "";
   if ($["publish-current"].textContent !== step) $["publish-current"].textContent = step;
   $["publish-current"].hidden = !current;
+  const progress = state.publishProgress;
+  $["publish-meter"].hidden = !progress;
+  if (progress) {
+    const { total, processed, failed } = progress;
+    let result = `Publishing · ${processed} / ${total} processed`;
+    if (processed === total) result = failed ? `Publishing finished · ${total - failed} published` : `Published ${total} / ${total}`;
+    if (failed) result += ` · ${failed} failed`;
+    $["publish-progress"].max = total;
+    $["publish-progress"].value = processed;
+    if ($["publish-meter-text"].textContent !== result) $["publish-meter-text"].textContent = result;
+  }
   $["publishing-activity"].hidden = !counts.length && !log.length;
   $["publish-activity-details"].hidden = !log.length;
   const logSignature = JSON.stringify(log);
@@ -163,7 +184,12 @@ function renderState() {
   $.progress.max = Math.max(rows.length, 1);
   $.progress.value = done;
   $["progress-text"].textContent = `${done} / ${rows.length} reviewed`;
-  $["next-status"].textContent = state.next ? `Next batch · ${state.next.ready} of ${state.next.total} ready` : "No further batch queued";
+  const next = state.next;
+  $["next-status"].textContent = next ? [
+    `Next batch · ${next.ready} of ${next.total} ready to review`,
+    next.scanning && `${next.scanning} still scanning`,
+    next.manual && `${next.manual} ${next.manual === 1 ? "needs" : "need"} manual research`,
+  ].filter(Boolean).join(" · ") : "No further batch queued";
   $["waiting-section"].hidden = waiting.length === 0;
   $["ready-section"].hidden = ready.length === 0;
   $["publish-ready"].hidden = !ready.some((school) => !school.inBatch);
@@ -184,7 +210,7 @@ function renderQueue(container, rows, followUp = false) {
     const button = element("button", "queue-entry");
     button.setAttribute("aria-current", String(school.id === schoolId));
     const mark = element("span", "queue-mark");
-    mark.dataset.state = school.decision ?? school.status;
+    mark.dataset.state = school.decision ?? (school.reviewable ? "ready" : school.status);
     mark.setAttribute("aria-hidden", "true");
     const label = element("span");
     const name = element("span", "queue-name", school.name);
@@ -216,6 +242,46 @@ function updateSearch() {
   $["image-search"].href = `https://www.google.com/search?${new URLSearchParams({ tbm: "isch", q: $.search.value })}`;
 }
 
+function sendResearchMessage(message) {
+  window.postMessage({ ...message, source: "logo-review-app" }, location.origin);
+}
+
+function openResearch() {
+  if (!extensionConnected || !schoolData || busy) return;
+  const query = $.search.value.trim();
+  if (!query) return;
+  researchSchool = schoolId;
+  sendResearchMessage({ type: "open-research", school: schoolId, query, website: $.website.hidden ? null : $.website.href });
+}
+
+function maybeOpenResearch() {
+  const data = schoolData;
+  if (!data || receivingResearch || researchSchool === schoolId || !$["auto-research"].checked || $["preview-dialog"].open) return;
+  if (data.decided === "logo" || data.decided === "no-logo" || (data.status !== "ready" && data.status !== "manual")) return;
+  if (data.needsResearch || data.assets.every((asset) => failedAssets.has(asset.id))) openResearch();
+}
+
+async function receiveResearchImage({ school, image, page, linked }) {
+  if (!state || busy || receivingResearch || $["preview-dialog"].open) {
+    error("Finish the current image preview before sending another logo.");
+    return;
+  }
+  if (!inReview(school) || (!linked && schoolId !== school)) {
+    error("Open the research tabs for the school you want to send this image to, then try again.");
+    return;
+  }
+  receivingResearch = true;
+  try {
+    if (schoolId !== school) await openSchool(school, true);
+    if (schoolId === school && schoolData) {
+      researchSchool = school;
+      await previewUpload(image, typeof page === "string" ? website(page) : null);
+    }
+  } finally {
+    receivingResearch = false;
+  }
+}
+
 function renderSchool(data, changed) {
   const { school, decided, readyFollowUp } = data;
   const inCurrentBatch = inBatch(school.id);
@@ -227,7 +293,7 @@ function renderSchool(data, changed) {
     $["school-name"].textContent = school.name;
     $.category.textContent = school.category === "college" ? "College" : "High school";
     $.location.textContent = locationOf(school);
-    $.search.value = `${school.name} logo`;
+    $.search.value = [school.name, school.city, school.state, "logo"].map((part) => part?.trim()).filter(Boolean).join(" ");
     $["copy-status"].textContent = "";
     $.copy.textContent = "Copy";
     $["record-details"].open = false;
@@ -236,7 +302,7 @@ function renderSchool(data, changed) {
         element("dd", "", key === "is_active" ? (value ? "Yes" : "No") : String(value))]));
     updateSearch();
   }
-  const link = website(school.website);
+  const link = website(data.website ?? school.website);
   $.website.hidden = !link;
   $["no-website"].hidden = Boolean(link);
   if (link) {
@@ -254,32 +320,29 @@ function renderSchool(data, changed) {
     $["selected-image"].src = apiPath("selected", { school: school.id, v: Date.now() });
   }
   const collecting = data.status === "crawling" || data.status === "waiting";
-  const status = collecting ? `Collecting images… ${data.assets.length ? `· ${data.assets.length.toLocaleString()} found` : ""}` :
-    data.assets.length ? `${data.assets.length.toLocaleString()} images from ${data.pages} ${data.pages === 1 ? "page" : "pages"}.` : "No website images available.";
+  const found = data.assets.length.toLocaleString();
+  const status = collecting ? [
+    data.reviewable ? "Ready to review · still scanning" : "Collecting images…",
+    data.assets.length && `${found} found`,
+  ].filter(Boolean).join(" · ") : data.needsResearch || !data.assets.length ? "No website previews available." :
+    `${found} images from ${data.pages} ${data.pages === 1 ? "page" : "pages"}.`;
   if ($["asset-status"].textContent !== status) $["asset-status"].textContent = status;
   const notes = data.notes.join(" ");
   if ($["asset-notes"].textContent !== notes) $["asset-notes"].textContent = notes;
   $["asset-notes"].hidden = !notes;
   $["crawl-more"].hidden = !data.more;
-  if (!shownAssets.size && data.assets.length) appendAssets();
-  else updateShowMore();
+  appendAssets(data.assets);
+  maybeOpenResearch();
 }
 
-function updateShowMore() {
-  const unseen = schoolData?.assets.filter((asset) => !shownAssets.has(asset.id)).length ?? 0;
-  $["show-more"].hidden = unseen === 0;
-  const text = `Show more images (${unseen.toLocaleString()})`;
-  if ($["show-more"].textContent !== text) $["show-more"].textContent = text;
-}
-
-function appendAssets() {
-  const next = (schoolData?.assets ?? []).filter((asset) => !shownAssets.has(asset.id)).slice(0, pageSize);
-  const cards = next.map((asset) => {
+function appendAssets(assets) {
+  const cards = document.createDocumentFragment();
+  for (const asset of assets) {
+    if (shownAssets.has(asset.id)) continue;
     shownAssets.add(asset.id);
-    return assetCard(asset, schoolId);
-  });
-  $["asset-grid"].append(...cards);
-  updateShowMore();
+    cards.append(assetCard(asset, schoolId));
+  }
+  $["asset-grid"].append(cards);
 }
 
 function assetCard(asset, school) {
@@ -297,22 +360,22 @@ function assetCard(asset, school) {
   image.addEventListener("error", () => {
     pick.replaceChildren(element("span", "", "Preview unavailable"));
     pick.disabled = true;
+    if (schoolId === school) {
+      failedAssets.add(asset.id);
+      maybeOpenResearch();
+    }
   });
   image.src = apiPath("preview", { school, asset: asset.id });
   pick.append(image);
-  pick.addEventListener("click", () => void mutate("select", { asset: asset.id }, undefined, true));
+  pick.addEventListener("click", () => void mutate("select", { asset: asset.id }, true));
   const caption = element("div", "asset-caption");
   const text = element("span", "asset-label", asset.source);
   const inspect = element("button", "", "Preview");
   inspect.setAttribute("aria-label", `Preview image: ${label}`);
   inspect.addEventListener("click", () => {
-    previewAsset = asset.id;
-    $["dialog-image"].dataset.autoBackground = pick.dataset.autoBackground ?? "light";
-    $["large-image"].src = apiPath("preview", { school, asset: asset.id, full: "1" });
-    $["large-metadata"].textContent = label;
-    const source = website(asset.url ?? asset.page);
-    $.original.hidden = !source;
-    if (source) $.original.href = source.href;
+    previewSelection = { asset: asset.id };
+    preparePreview({ image: apiPath("preview", { school, asset: asset.id, full: "1" }), description: label,
+      source: website(asset.url ?? asset.page), background: pick.dataset.autoBackground });
     $["preview-dialog"].showModal();
   });
   caption.append(text, inspect);
@@ -320,13 +383,60 @@ function assetCard(asset, school) {
   return card;
 }
 
+function preparePreview({ image, description, source, background = "light", confirm = false }) {
+  $["preview-title"].textContent = confirm ? "Confirm logo" : "Image preview";
+  $["close-preview"].textContent = confirm ? "Cancel" : "Close";
+  $["confirm-keys"].hidden = !confirm;
+  $["dialog-image"].classList.toggle("confirmation-preview", confirm);
+  $["dialog-image"].dataset.autoBackground = background;
+  $["large-image"].src = image;
+  $["large-metadata"].textContent = description;
+  $.original.hidden = !source;
+  if (source) $.original.href = source.href;
+}
+
+function discardPreview(selection) {
+  if (selection?.staged) void api("discard-staged", selection, postOptions()).catch(() => {});
+}
+
+async function previewUpload(body, source) {
+  if (!schoolId || busy || $["preview-dialog"].open) return;
+  const scope = { school: schoolId, batch: state.batch?.id ?? "" };
+  busy = true;
+  error("");
+  syncControls();
+  const hint = $["upload-hint"].textContent;
+  $["upload-hint"].textContent = "Preparing image preview…";
+  try {
+    const referer = source ? source.origin + source.pathname : undefined;
+    const { staged } = await api("stage", referer ? { ...scope, referer } : scope, postOptions(body));
+    previewSelection = { ...scope, staged };
+    const school = schoolData?.school;
+    const description = school ? [school.name, locationOf(school)].filter(Boolean).join(" · ") : "";
+    preparePreview({ image: apiPath("staged", previewSelection), description, source, confirm: true });
+    await $["large-image"].decode();
+    $["preview-dialog"].showModal();
+  } catch (reason) {
+    discardPreview(previewSelection);
+    previewSelection = undefined;
+    error(reason.message);
+  } finally {
+    busy = false;
+    $["upload-hint"].textContent = hint;
+    syncControls();
+  }
+  if ($["preview-dialog"].open) $["choose-preview"].focus();
+}
+
 async function openSchool(id, focus = false) {
   const changed = schoolId !== id || !schoolData;
+  if (schoolId !== id) researchSchool = undefined;
   schoolId = id;
   if (focus) error("");
   if (changed) {
     schoolData = undefined;
     shownAssets.clear();
+    failedAssets.clear();
     $["asset-grid"].replaceChildren();
     $["school-panel"].hidden = true;
     $.placeholder.hidden = false;
@@ -366,7 +476,7 @@ async function refresh() {
   }
 }
 
-async function mutate(action, params = {}, body, advance = false) {
+async function mutate(action, params = {}, advance = false) {
   if (busy || !state) return false;
   busy = true;
   mutationVersion++;
@@ -375,9 +485,7 @@ async function mutate(action, params = {}, body, advance = false) {
   const current = schoolId;
   const wasInBatch = inBatch(current);
   try {
-    const headers = { "X-Logo-Review": "1" };
-    if (typeof body === "string") headers["Content-Type"] = "text/plain;charset=UTF-8";
-    state = await api(action, { school: schoolId ?? "", batch: state.batch?.id ?? "", ...params }, { method: "POST", headers, body });
+    state = await api(action, { school: schoolId ?? "", batch: state.batch?.id ?? "", ...params }, postOptions());
     if (action === "select") $["selected-image"].removeAttribute("src");
     renderState();
     if (action === "publish" || (current && !inReview(current))) await openSchool(nextSchool(), true);
@@ -390,6 +498,7 @@ async function mutate(action, params = {}, body, advance = false) {
   } finally {
     busy = false;
     syncControls();
+    maybeOpenResearch();
   }
 }
 
@@ -413,34 +522,46 @@ $.copy.addEventListener("click", async () => {
     $.search.select();
   }
 });
-$["no-logo"].addEventListener("click", () => void mutate("no-logo", {}, undefined, true));
-$["finish-later"].addEventListener("click", () => void mutate("finish-later", {}, undefined, true));
+$["no-logo"].addEventListener("click", () => void mutate("no-logo", {}, true));
+$["finish-later"].addEventListener("click", () => void mutate("finish-later", {}, true));
 $["resume-batch"].addEventListener("click", () => void openSchool(nextSchool(), true));
 $.clear.addEventListener("click", () => void mutate("clear"));
 $.publish.addEventListener("click", () => void mutate("publish"));
 $["publish-ready"].addEventListener("click", () => void mutate("publish-ready"));
 $.retry.addEventListener("click", () => void mutate("retry"));
 $["crawl-more"].addEventListener("click", () => void mutate("more"));
-$["show-more"].addEventListener("click", appendAssets);
 $["large-image"].addEventListener("load", () => chooseBackground($["large-image"], $["dialog-image"]));
 $["selected-image"].addEventListener("load", () => chooseBackground($["selected-image"], $["selected-image"]));
 $["close-preview"].addEventListener("click", () => $["preview-dialog"].close());
+$["preview-dialog"].addEventListener("close", () => {
+  discardPreview(previewSelection);
+  previewSelection = undefined;
+  $["large-image"].removeAttribute("src");
+});
 $["choose-preview"].addEventListener("click", async () => {
+  const selection = previewSelection;
+  if (!selection || busy) return;
+  previewSelection = undefined;
   $["preview-dialog"].close();
-  await mutate("select", { asset: previewAsset }, undefined, true);
+  if (selection.staged && selection.school !== schoolId) {
+    discardPreview(selection);
+    error("The school changed while the preview was open. Paste or upload the image again.");
+    return;
+  }
+  if (!await mutate("select", selection, true)) discardPreview(selection);
 });
 $["upload-button"].addEventListener("click", () => $.upload.click());
 $.upload.addEventListener("change", () => {
   const file = $.upload.files[0];
-  if (file) void mutate("select", {}, file, true);
+  if (file) void previewUpload(file);
   $.upload.value = "";
 });
 document.addEventListener("paste", (event) => {
-  if (!schoolId || busy || event.target.closest("input, textarea, [contenteditable]")) return;
+  if (!schoolId || busy || $["preview-dialog"].open || event.target.closest("input, textarea, [contenteditable]")) return;
   const value = event.clipboardData && imagePayload(event.clipboardData);
   if (value) {
     event.preventDefault();
-    void mutate("select", {}, value, true);
+    void previewUpload(value);
   }
 });
 $["drop-zone"].addEventListener("dragenter", (event) => {
@@ -457,11 +578,31 @@ $["drop-zone"].addEventListener("drop", (event) => {
   dragging = 0;
   $["drop-zone"].classList.remove("dragging");
   const payload = event.dataTransfer && imagePayload(event.dataTransfer);
-  if (payload) void mutate("select", {}, payload, true);
+  if (payload) void previewUpload(payload);
   else error("Drop an image file or a direct image address.");
 });
 
 appearance("theme", [$.theme]);
 appearance("imageBackground", [$["image-background"], $["dialog-background"]]);
+try { $["auto-research"].checked = localStorage.getItem(researchPreference) !== "off"; } catch { /* The default still applies. */ }
+$["auto-research"].addEventListener("change", () => {
+  try { localStorage.setItem(researchPreference, $["auto-research"].checked ? "on" : "off"); } catch { /* Keep the current value. */ }
+  maybeOpenResearch();
+});
+$["open-research"].addEventListener("click", openResearch);
+window.addEventListener("message", (event) => {
+  if (event.source !== window || event.origin !== location.origin || event.data?.source !== "logo-review-extension") return;
+  const message = event.data;
+  if (message.type === "connected") {
+    extensionConnected = true;
+    $["research-controls"].hidden = false;
+    maybeOpenResearch();
+  } else if (message.type === "image" && typeof message.school === "string" && typeof message.image === "string") {
+    void receiveResearchImage(message);
+  } else if (message.type === "error" && typeof message.message === "string") {
+    error(message.message);
+  }
+});
+sendResearchMessage({ type: "connect" });
 void refresh();
 setInterval(() => void refresh(), 1_500);
