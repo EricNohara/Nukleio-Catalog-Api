@@ -12,6 +12,7 @@
     "audit:consolidate-education-duplicates": "tsx scripts/audit/consolidate-education-duplicates.ts",
     "logos:scrape": "tsx scripts/logos/scrape-website-logos.ts",
     "logos:review": "tsx scripts/logos/manual-review/server.ts",
+    "logos:sync": "tsx scripts/logos/sync-school-logos.ts",
     "enrichment:missing-websites": "tsx scripts/enrichment/export-missing-websites.ts",
     "enrichment:import-websites": "tsx scripts/enrichment/import-enriched-websites.ts"
   },

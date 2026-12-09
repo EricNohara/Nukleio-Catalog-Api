@@ -3764,7 +3764,7 @@ async function runEvaluation(
 }
 
 export {
-  elementAssetUrls, elementMetadata, HostLimiter, institutionMatchScore, isSignInPage, materializeInlineSvg,
+  DATABASE_NAME, elementAssetUrls, elementMetadata, HostLimiter, institutionMatchScore, isSignInPage, materializeInlineSvg,
   normalizeUrl, queryLocal, queryRemote, renderableSvg, runWrangler, semanticAncestry,
   sqlValue, structuralScore, tokenScore,
 };

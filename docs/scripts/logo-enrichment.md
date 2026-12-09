@@ -37,6 +37,16 @@ npx wrangler whoami
 
 The manual app runs without an OpenAI key or a local model.
 
+### Sync published logos after using another computer
+
+From the repo root, run this before starting or restarting the review app:
+
+```powershell
+npm run logos:sync
+```
+
+The command reads published `logo_key` values from remote D1 and fills empty keys on matching local schools. It matches by `source` and `source_id` so the two database IDs can differ. It preserves existing local keys and reports schools missing from the local catalog. For a preview, use `npm run logos:sync -- --dry-run`. The sync uses the current Wrangler session and leaves draft selections, skips, and deferred schools in the local review-state folder.
+
 ## AI scraper
 
 `scripts/logos/scrape-website-logos.ts` builds a broad inventory of image, SVG, CSS, and metadata assets from each school's official site. It records each asset's semantic DOM ancestry all the way to the document root, uses the selected AI provider to text-rank the inventory, converts the top ranked assets to compressed WebP previews, and asks a vision-language model to select one official institution or district logo—or decline them all.
