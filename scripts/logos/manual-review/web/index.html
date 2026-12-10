@@ -22,6 +22,7 @@
           <option value="dark">Dark</option>
         </select>
       </label>
+      <button id="split-review" hidden disabled>Split review</button>
       <button id="publish" class="primary" disabled>Publish batch</button>
     </div>
   </header>
@@ -91,7 +92,7 @@
             <span id="copy-status" class="sr-only" aria-live="polite"></span>
           </div>
           <div id="research-controls" class="research-controls" hidden>
-            <label><input id="auto-research" type="checkbox" checked> Auto-open research tabs when images are unavailable</label>
+            <label><input id="auto-research" type="checkbox" checked> Auto-open research tabs</label>
             <button id="open-research">Open research tabs</button>
           </div>
           <div id="drop-zone" class="drop-zone" tabindex="0" aria-label="Paste or drop an image">
@@ -119,7 +120,6 @@
           <div id="asset-grid" class="asset-grid"></div>
           <p id="asset-notes" class="muted asset-notes" hidden></p>
           <div class="asset-actions">
-            <button id="crawl-more" hidden>Scan more pages</button>
           </div>
         </section>
       </section>

@@ -5,13 +5,14 @@ import path from "node:path";
 import sharp from "sharp";
 import { normalizeUrl, renderableSvg } from "../scrape-website-logos.js";
 import { publishLogo, type School, type SchoolIdentity } from "./catalog.js";
-import { Discovery, message, newInventory, PAGE_BUDGET, type Asset, type Inventory } from "./discovery.js";
+import { Discovery, hasLikelyLogo, message, newInventory, type Asset, type Inventory } from "./discovery.js";
 
 export const IMAGE_LIMIT = 12 * 1024 * 1024;
 const BATCH_SIZE = 20;
-const PRIMED_PREVIEWS = 25;
+const SHORTLIST_SIZE = 25;
+const PREVIEW_ATTEMPTS = 40;
 const REVIEWABLE_PREVIEWS = 8;
-const PREVIEW_CACHE_LIMIT = 80;
+const PREVIEW_TIMEOUT = 3_500;
 const PUBLISH_LOG_LIMIT = 24;
 const STAGED_IMAGE_LIMIT = 16;
 
@@ -31,20 +32,18 @@ type ImageFiles = { full: Buffer; thumbnail: Buffer };
 type ManualImage = { url: string; referer?: string } | { upload: Buffer };
 type StagedImage = { school: string; batch: string; bytes: Buffer };
 type Preview = {
+  asset: Asset;
   result: Promise<ImageFiles>;
   status: "pending" | "ready" | "failed";
-  foreground: boolean;
-  primeRank?: number;
 };
 type SchoolReview = {
   school: School;
   key: string;
   inventory: Inventory;
   previews: Map<string, Preview>;
-  primed: Set<string>;
-  scanning: boolean;
-  reviewable: boolean;
-  previewTarget?: number;
+  preparing: boolean;
+  prepared: boolean;
+  discoveryComplete: boolean;
 };
 type PublishEvent = { time: string; text: string; failed: boolean };
 
@@ -82,7 +81,7 @@ class WorkQueue {
     }
   }
 
-  dispatch(): void {
+  private dispatch(): void {
     if (this.dispatchPending) return;
     this.dispatchPending = true;
     queueMicrotask(() => {
@@ -184,7 +183,7 @@ export class Review {
 
   private createReview(school: School): SchoolReview {
     const review = { school, key: decisionKey(school), inventory: newInventory(school), previews: new Map<string, Preview>(),
-      primed: new Set<string>(), scanning: false, reviewable: false };
+      preparing: false, prepared: false, discoveryComplete: false };
     this.reviews.set(school.id, review);
     return review;
   }
@@ -202,55 +201,71 @@ export class Review {
     return upcoming >= 0 ? upcoming * 2 + 1 : 0;
   }
 
-  private async prepare(review: SchoolReview, requested = false): Promise<void> {
-    if (review.scanning || !review.inventory.pending.size) return;
-    review.scanning = true;
+  private async prepare(review: SchoolReview): Promise<void> {
+    const { inventory, school } = review;
+    if (review.preparing || review.prepared || inventory.status === "manual" || !this.shouldScan(review)) return;
+    review.preparing = true;
     const reviewing = () => this.shouldScan(review);
-    const warm = () => { if (reviewing()) this.warmPreviews(review); };
     try {
-      for (let remaining = PAGE_BUDGET; remaining && review.inventory.pending.size && reviewing(); remaining--) {
-        const isFirstPage = review.inventory.visited.size === 0;
+      if (inventory.status === "waiting") {
         await this.crawler.run(async () => {
-          if (!reviewing()) return;
-          await this.discovery.crawl(review.school, review.inventory, 1, reviewing, warm);
-          warm();
-        }, () => isFirstPage ? this.schoolPriority(review) : requested ? 80 : 100,
-        () => !isFirstPage);
+          if (reviewing()) await this.discovery.homepage(school, inventory);
+        }, () => this.schoolPriority(review), () => false);
       }
+      if (!reviewing()) return;
+      if (!review.discoveryComplete) {
+        if (inventory.pages && !hasLikelyLogo(inventory)) {
+          await this.crawler.run(async () => {
+            if (reviewing()) await this.discovery.fallback(school, inventory, reviewing);
+          }, () => 100 + this.schoolPriority(review), () => true);
+        }
+        if (!reviewing()) return;
+        review.discoveryComplete = true;
+      }
+      await this.preparePreviews(review, reviewing);
+      review.prepared = reviewing();
     } catch (error) {
-      review.inventory.notes.add(`Asset collection stopped. ${message(error)}`);
-      review.inventory.status = review.inventory.pages ? "ready" : "manual";
+      inventory.notes.add(`Asset collection stopped. ${message(error)}`);
+      inventory.status = inventory.pages ? "ready" : "manual";
+      review.prepared = true;
     } finally {
-      review.scanning = false;
-      this.updateReadiness(review);
+      review.preparing = false;
     }
   }
 
-  private warmPreviews(review: SchoolReview): void {
-    if (review.primed.size >= PRIMED_PREVIEWS || !review.inventory.assets.size) return;
-    const ranked = this.sortedAssets(review);
-    review.previewTarget ??= Math.min(REVIEWABLE_PREVIEWS, ranked.length);
-    for (const asset of ranked) {
-      if (review.primed.size >= PRIMED_PREVIEWS) break;
-      if (review.primed.has(asset.id)) continue;
-      const primeRank = review.primed.size;
-      review.primed.add(asset.id);
-      void this.preview(review, asset, false, primeRank).catch(() => {});
+  private async preparePreviews(review: SchoolReview, reviewing: () => boolean): Promise<void> {
+    const ranked = [...review.inventory.assets.values()].sort((a, b) => b.rank - a.rank);
+    while (reviewing()) {
+      const groups = new Set([...review.previews.values()].filter(({ status }) => status !== "failed")
+        .map(({ asset }) => asset.group ?? asset.id));
+      const round: Promise<ImageFiles>[] = [];
+      for (const asset of ranked) {
+        if (groups.size >= SHORTLIST_SIZE || review.previews.size >= PREVIEW_ATTEMPTS) break;
+        const group = asset.group ?? asset.id;
+        if (groups.has(group) || review.previews.has(asset.id)) continue;
+        groups.add(group);
+        round.push(this.preview(review, asset, groups.size <= REVIEWABLE_PREVIEWS));
+      }
+      if (!round.length) return;
+      await Promise.allSettled(round);
     }
-    this.updateReadiness(review);
   }
 
-  private updateReadiness(review: SchoolReview): void {
-    if (review.reviewable || !review.previewTarget) return;
-    const previews = [...review.previews.values()];
-    const ready = previews.filter((preview) => preview.status === "ready").length;
-    review.reviewable = ready >= review.previewTarget ||
-      (ready > 0 && !review.scanning && !previews.some((preview) => preview.primeRank !== undefined && preview.status === "pending"));
+  private gallery(review: SchoolReview): Asset[] {
+    const assets: Asset[] = [];
+    // Show the completed prefix so a later result never moves a visible tile.
+    for (const { asset, status } of review.previews.values()) {
+      if (status === "pending") break;
+      if (status === "ready") assets.push(asset);
+    }
+    return assets;
   }
 
-  private needsResearch(review: SchoolReview): boolean {
-    if (review.scanning || review.reviewable || review.inventory.status === "waiting") return false;
-    return [...review.inventory.assets.keys()].every((id) => review.previews.get(id)?.status === "failed");
+  private preparationStatus(review: SchoolReview) {
+    const assets = this.gallery(review);
+    const status = review.preparing ? "crawling" : review.inventory.status;
+    return { assets, status, reviewable: assets.length >= REVIEWABLE_PREVIEWS || (assets.length > 0 && !review.preparing),
+      needsResearch: status !== "crawling" && status !== "waiting" && assets.length === 0 };
   }
 
   private decision(id: string): Decision | undefined {
@@ -274,18 +289,18 @@ export class Review {
       return [{ id: school.id, name: school.name, city: school.city, state: school.state,
         decision: decision.kind, inBatch: batch?.schools.includes(key) ?? false }];
     });
-    const upcoming = next?.schools.map((key) => this.reviews.get(this.schoolByKey.get(key)!.id)!);
+    const upcoming = next?.schools.map((key) => this.preparationStatus(this.reviews.get(this.schoolByKey.get(key)!.id)!));
     return {
       batch: batch && { id: batch.id, schools: batch.schools.map((key) => {
         const review = this.reviews.get(this.schoolByKey.get(key)!.id)!;
-        const { school, inventory, scanning, reviewable } = review;
-        const status = scanning ? "crawling" : inventory.status;
+        const { school } = review;
+        const { assets, status, reviewable } = this.preparationStatus(review);
         return { id: school.id, name: school.name, city: school.city, state: school.state,
-          status, available: inventory.assets.size > 0 || status === "ready" || status === "manual",
+          status, available: assets.length > 0 || status === "ready" || status === "manual",
           reviewable, decision: decisions[key]?.kind };
       }) },
       next: upcoming && { total: upcoming.length, ready: upcoming.filter((review) => review.reviewable).length,
-        scanning: upcoming.filter((review) => review.scanning).length, manual: upcoming.filter((review) => this.needsResearch(review)).length },
+        scanning: upcoming.filter((review) => review.status === "crawling").length, manual: upcoming.filter((review) => review.needsResearch).length },
       followUps,
       publishing: rows.filter((row) => row.status === "queued").length,
       published: rows.filter((row) => row.status === "published").length,
@@ -308,85 +323,55 @@ export class Review {
     return this.reviews.get(id) ?? this.createReview(school);
   }
 
-  private sortedAssets(review: SchoolReview): Asset[] {
-    return [...review.inventory.assets.values()].sort((a, b) => b.rank - a.rank);
-  }
-
   detail(id: string) {
     const review = this.schoolReview(id);
     const { inventory, school } = review;
     const decision = this.decision(id);
-    if (inventory.status === "waiting" && (!decision || isFollowUp(decision))) void this.prepare(review, true);
+    void this.prepare(review);
+    const { assets, status, reviewable, needsResearch } = this.preparationStatus(review);
     return {
-      school, pages: inventory.pages, notes: [...inventory.notes], more: inventory.pending.size > 0 && !review.scanning && inventory.status === "ready",
-      status: review.scanning ? "crawling" : inventory.status, reviewable: review.reviewable, needsResearch: this.needsResearch(review), website: inventory.root,
+      school, pages: inventory.pages, notes: [...inventory.notes], status, reviewable, needsResearch, website: inventory.root,
       decided: decision?.kind, readyFollowUp: isReadyFollowUp(decision),
-      assets: this.sortedAssets(review).map(({ id: assetId, url, page, source, metadata }) =>
+      assets: assets.map(({ id: assetId, url, page, source, metadata }) =>
         ({ id: assetId, url: url?.startsWith("data:") ? null : url, page, source, metadata })),
     };
   }
 
-  more(id: string, batchId: string): void {
-    const review = this.schoolReview(id, batchId);
-    if (review.inventory.status === "ready") void this.prepare(review, true);
-  }
-
-  private preview(review: SchoolReview, asset: Asset, foreground = false, primeRank?: number): Promise<ImageFiles> {
-    const existing = review.previews.get(asset.id);
-    if (existing) {
-      if (primeRank !== undefined) existing.primeRank = primeRank;
-      if (foreground) {
-        existing.foreground = true;
-        review.previews.delete(asset.id);
-        review.previews.set(asset.id, existing);
-        if (existing.status === "pending") this.previews.dispatch();
-      }
-      return existing.result;
-    }
+  private preview(review: SchoolReview, asset: Asset, priority: boolean): Promise<ImageFiles> {
     const result = this.previews.run(async () => {
-      if (!entry.foreground && !this.shouldScan(review)) {
+      if (!this.shouldScan(review)) {
         review.previews.delete(asset.id);
         throw new ReviewError(409, "This preview is no longer needed for prefetch.");
       }
-      const browserImage = asset.url ? review.inventory.browserImages.get(asset.url) : undefined;
-      const browserPreview = browserImage && !asset.image ? await normalizeImage(browserImage).catch(() => null) : null;
-      const full = browserPreview ?? await normalizeImage(asset.image ?? (asset.svg
-        ? await renderableSvg(asset.svg, asset.page, async (url) => (await this.discovery.web.read(url, IMAGE_LIMIT, asset.page)).bytes.toString())
-        : await this.imageBytes(asset.url!, asset.page)));
+      const full = await normalizeImage(asset.image ?? (asset.svg
+        ? await renderableSvg(asset.svg, asset.page, async (url) =>
+          (await this.discovery.web.read(url, IMAGE_LIMIT, asset.page, undefined, PREVIEW_TIMEOUT)).bytes.toString())
+        : await this.imageBytes(asset.url!, asset.page, PREVIEW_TIMEOUT)));
       const thumbnail = await sharp(full).resize(280, 180, { fit: "inside", withoutEnlargement: true }).webp({ quality: 82 }).toBuffer();
       return { full, thumbnail };
-    }, () => entry.foreground ? -1 : this.schoolPriority(review) + ((entry.primeRank ?? PRIMED_PREVIEWS) < REVIEWABLE_PREVIEWS ? 0 : 100),
-    () => !entry.foreground && (entry.primeRank ?? PRIMED_PREVIEWS) >= REVIEWABLE_PREVIEWS);
-    const entry: Preview = { result, status: "pending", foreground, primeRank };
+    }, () => this.schoolPriority(review) + (priority ? 0 : 100), () => !priority);
+    const entry: Preview = { asset, result, status: "pending" };
     review.previews.set(asset.id, entry);
-    void result.then(() => { entry.status = "ready"; }, () => { entry.status = "failed"; }).then(() => {
-      this.updateReadiness(review);
-      if (review.previews.size <= PREVIEW_CACHE_LIMIT) return;
-      for (const [id, preview] of review.previews) {
-        if (preview.status === "pending" || preview.primeRank !== undefined) continue;
-        review.previews.delete(id);
-        if (review.previews.size <= PREVIEW_CACHE_LIMIT) break;
-      }
-    });
+    void result.then(() => { entry.status = "ready"; }, () => { entry.status = "failed"; });
     return result;
   }
 
-  private async imageBytes(url: string, referer?: string): Promise<Buffer> {
+  private async imageBytes(url: string, referer?: string, timeout?: number): Promise<Buffer> {
     const data = url.match(/^data:image\/[\w.+-]+(?:;charset=[^;,]+)?(;base64)?,([\s\S]*)$/i);
     if (data) {
       if (url.length > IMAGE_LIMIT * 2) throw new ReviewError(413, "Image exceeds the 12 MB limit.");
       return Buffer.from(data[1] ? data[2] : decodeURIComponent(data[2]), data[1] ? "base64" : "utf8");
     }
     if (url.length > 16_384 || !/^https?:\/\//i.test(url)) throw new ReviewError(422, "Paste an image or a direct image address.");
-    const { bytes } = await this.discovery.web.read(url, IMAGE_LIMIT, referer);
+    const { bytes } = await this.discovery.web.read(url, IMAGE_LIMIT, referer, undefined, timeout);
     return bytes;
   }
 
   async image(id: string, assetId: string, full: boolean): Promise<Buffer> {
     const review = this.schoolReview(id);
-    const asset = review.inventory.assets.get(assetId);
-    if (!asset) throw new ReviewError(404, "Asset unavailable.");
-    const image = await this.preview(review, asset, true);
+    const preview = review.previews.get(assetId);
+    if (preview?.status !== "ready") throw new ReviewError(404, "Asset unavailable.");
+    const image = await preview.result;
     return full ? image.full : image.thumbnail;
   }
 
@@ -465,9 +450,7 @@ export class Review {
     } else {
       throw new ReviewError(409, "This school is already waiting for an image.");
     }
-    if (["waiting", "ready"].includes(review.inventory.status) && review.inventory.pending.size) {
-      void this.prepare(review, true);
-    }
+    void this.prepare(review);
   }
 
   submit(batchId: string): void {

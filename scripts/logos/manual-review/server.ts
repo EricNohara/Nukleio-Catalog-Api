@@ -89,7 +89,6 @@ export function createReviewServer(review: Review) {
         } else if (url.pathname === "/api/no-logo") review.setNoLogo(school, batch);
         else if (url.pathname === "/api/finish-later") review.finishLater(school, batch);
         else if (url.pathname === "/api/clear") review.clear(school, batch);
-        else if (url.pathname === "/api/more") review.more(school, batch);
         else if (url.pathname === "/api/publish") review.submit(batch);
         else if (url.pathname === "/api/publish-ready") review.submitReady();
         else if (url.pathname === "/api/retry") review.retry();

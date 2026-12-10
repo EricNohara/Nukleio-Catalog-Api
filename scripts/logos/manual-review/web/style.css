@@ -26,7 +26,7 @@
 :root[data-theme="dark"] { color-scheme: dark; }
 
 * { box-sizing: border-box; }
-body { margin: 0; min-width: 320px; }
+body { --topbar-height: 64px; margin: 0; min-width: 320px; }
 [hidden] { display: none !important; }
 a { color: var(--accent); text-underline-offset: 0.17em; }
 a:hover { color: var(--accent-hover); }
@@ -54,8 +54,10 @@ h1, h2, p { margin: 0; }
 h1 { font-size: clamp(28px, 4vw, 45px); letter-spacing: -0.045em; line-height: 1.08; }
 h2 { font-size: 16px; letter-spacing: -0.015em; }
 
+.split-layout { --topbar-height: 44px; }
+
 .topbar {
-  min-height: 64px;
+  min-height: var(--topbar-height);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -73,8 +75,14 @@ h2 { font-size: 16px; letter-spacing: -0.015em; }
 .publish-meter progress { height: 8px; }
 .view-setting { display: flex; gap: 7px; align-items: center; color: var(--muted); font-size: 13px; white-space: nowrap; }
 .view-setting select { min-height: 34px; padding: 5px 8px; }
-.layout { display: grid; grid-template-columns: 268px minmax(0, 1fr); min-height: calc(100vh - 64px); }
-.sidebar { position: sticky; top: 64px; height: calc(100vh - 64px); overflow: auto; border-right: 1px solid var(--border); padding: 24px 15px; background: var(--sidebar); }
+.split-layout .topbar { gap: 6px 10px; padding: 5px 14px; }
+.split-layout .title { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; }
+.split-layout .toolbar { flex: none; gap: 8px; }
+.split-layout .toolbar :is(button, select) { min-height: 30px; padding: 4px 8px; font-size: 13px; }
+.split-layout .publish-meter { gap: 2px; }
+.split-layout .publish-meter progress { height: 6px; }
+.layout { display: grid; grid-template-columns: 268px minmax(0, 1fr); min-height: calc(100vh - var(--topbar-height)); }
+.sidebar { position: sticky; top: var(--topbar-height); height: calc(100vh - var(--topbar-height)); overflow: auto; border-right: 1px solid var(--border); padding: 24px 15px; background: var(--sidebar); }
 .queue-header { padding: 0 9px 16px; display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 9px; }
 #progress-text, .next-status { font-size: 12px; font-weight: 600; color: var(--muted); }
 progress { width: 100%; height: 6px; grid-column: 1 / -1; accent-color: var(--accent); }

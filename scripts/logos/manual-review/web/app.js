@@ -1,7 +1,6 @@
 const byId = (id) => document.getElementById(id);
 const $ = Object.fromEntries([...document.querySelectorAll("[id]")].map((node) => [node.id, node]));
 const shownAssets = new Set();
-const failedAssets = new Set();
 const researchPreference = "logo-review:auto-research";
 const sample = document.createElement("canvas");
 const pixels = sample.getContext("2d", { willReadFrequently: true });
@@ -23,6 +22,9 @@ let failureSignature = "";
 let previewSelection;
 let dragging = 0;
 let extensionConnected = false;
+let splitLayout = false;
+let changingLayout = false;
+let autoResearch = true;
 let researchSchool;
 let receivingResearch = false;
 
@@ -126,7 +128,10 @@ function syncControls() {
   const rows = state?.batch?.schools ?? [];
   const complete = rows.length > 0 && rows.every((school) => school.decision);
   $.publish.disabled = busy || !complete;
-  for (const id of ["no-logo", "finish-later", "resume-batch", "publish-ready", "upload-button", "clear", "crawl-more", "retry", "choose-preview", "open-research"]) byId(id).disabled = busy;
+  for (const id of ["no-logo", "finish-later", "resume-batch", "publish-ready", "upload-button", "clear", "retry", "choose-preview"]) byId(id).disabled = busy;
+  $["open-research"].disabled = busy || changingLayout;
+  $["split-review"].disabled = busy || changingLayout || (!splitLayout && !schoolData);
+  $["auto-research"].disabled = splitLayout || changingLayout;
   $.workspace.setAttribute("aria-busy", String(busy));
 }
 
@@ -246,19 +251,31 @@ function sendResearchMessage(message) {
   window.postMessage({ ...message, source: "logo-review-app" }, location.origin);
 }
 
-function openResearch() {
-  if (!extensionConnected || !schoolData || busy) return;
+function researchRequest(type) {
   const query = $.search.value.trim();
-  if (!query) return;
+  if (!schoolData || !query) return;
   researchSchool = schoolId;
-  sendResearchMessage({ type: "open-research", school: schoolId, query, website: $.website.hidden ? null : $.website.href });
+  return { type, school: schoolId, query, website: $.website.hidden ? null : $.website.href };
+}
+
+function openResearch() {
+  if (!extensionConnected || busy || changingLayout) return;
+  const request = researchRequest("open-research");
+  if (request) sendResearchMessage(request);
 }
 
 function maybeOpenResearch() {
-  const data = schoolData;
-  if (!data || receivingResearch || researchSchool === schoolId || !$["auto-research"].checked || $["preview-dialog"].open) return;
-  if (data.decided === "logo" || data.decided === "no-logo" || (data.status !== "ready" && data.status !== "manual")) return;
-  if (data.needsResearch || data.assets.every((asset) => failedAssets.has(asset.id))) openResearch();
+  if (receivingResearch || researchSchool === schoolId || (!splitLayout && !autoResearch) || $["preview-dialog"].open) return;
+  openResearch();
+}
+
+function changeLayout() {
+  const request = splitLayout ? { type: "stop-split" } : researchRequest("start-split");
+  if (!request) return;
+  changingLayout = true;
+  error("");
+  syncControls();
+  sendResearchMessage(request);
 }
 
 async function receiveResearchImage({ school, image, page, linked }) {
@@ -322,15 +339,14 @@ function renderSchool(data, changed) {
   const collecting = data.status === "crawling" || data.status === "waiting";
   const found = data.assets.length.toLocaleString();
   const status = collecting ? [
-    data.reviewable ? "Ready to review · still scanning" : "Collecting images…",
-    data.assets.length && `${found} found`,
+    data.reviewable ? "Ready to review · preparing more previews" : "Preparing website previews…",
+    data.assets.length && `${found} ready`,
   ].filter(Boolean).join(" · ") : data.needsResearch || !data.assets.length ? "No website previews available." :
     `${found} images from ${data.pages} ${data.pages === 1 ? "page" : "pages"}.`;
   if ($["asset-status"].textContent !== status) $["asset-status"].textContent = status;
   const notes = data.notes.join(" ");
   if ($["asset-notes"].textContent !== notes) $["asset-notes"].textContent = notes;
   $["asset-notes"].hidden = !notes;
-  $["crawl-more"].hidden = !data.more;
   appendAssets(data.assets);
   maybeOpenResearch();
 }
@@ -360,10 +376,6 @@ function assetCard(asset, school) {
   image.addEventListener("error", () => {
     pick.replaceChildren(element("span", "", "Preview unavailable"));
     pick.disabled = true;
-    if (schoolId === school) {
-      failedAssets.add(asset.id);
-      maybeOpenResearch();
-    }
   });
   image.src = apiPath("preview", { school, asset: asset.id });
   pick.append(image);
@@ -436,7 +448,6 @@ async function openSchool(id, focus = false) {
   if (changed) {
     schoolData = undefined;
     shownAssets.clear();
-    failedAssets.clear();
     $["asset-grid"].replaceChildren();
     $["school-panel"].hidden = true;
     $.placeholder.hidden = false;
@@ -450,6 +461,7 @@ async function openSchool(id, focus = false) {
     if (schoolId !== id || !inReview(id)) return;
     schoolData = data;
     renderSchool(data, changed);
+    syncControls();
     if (focus) {
       window.scrollTo({ top: 0 });
       $["school-name"].focus({ preventScroll: true });
@@ -529,7 +541,6 @@ $.clear.addEventListener("click", () => void mutate("clear"));
 $.publish.addEventListener("click", () => void mutate("publish"));
 $["publish-ready"].addEventListener("click", () => void mutate("publish-ready"));
 $.retry.addEventListener("click", () => void mutate("retry"));
-$["crawl-more"].addEventListener("click", () => void mutate("more"));
 $["large-image"].addEventListener("load", () => chooseBackground($["large-image"], $["dialog-image"]));
 $["selected-image"].addEventListener("load", () => chooseBackground($["selected-image"], $["selected-image"]));
 $["close-preview"].addEventListener("click", () => $["preview-dialog"].close());
@@ -584,21 +595,40 @@ $["drop-zone"].addEventListener("drop", (event) => {
 
 appearance("theme", [$.theme]);
 appearance("imageBackground", [$["image-background"], $["dialog-background"]]);
-try { $["auto-research"].checked = localStorage.getItem(researchPreference) !== "off"; } catch { /* The default still applies. */ }
+try { autoResearch = localStorage.getItem(researchPreference) !== "off"; } catch { /* The default still applies. */ }
+$["auto-research"].checked = autoResearch;
 $["auto-research"].addEventListener("change", () => {
-  try { localStorage.setItem(researchPreference, $["auto-research"].checked ? "on" : "off"); } catch { /* Keep the current value. */ }
+  autoResearch = $["auto-research"].checked;
+  try { localStorage.setItem(researchPreference, autoResearch ? "on" : "off"); } catch { /* Keep the current value. */ }
+  if (autoResearch) researchSchool = undefined;
   maybeOpenResearch();
 });
 $["open-research"].addEventListener("click", openResearch);
+$["split-review"].addEventListener("click", changeLayout);
 window.addEventListener("message", (event) => {
   if (event.source !== window || event.origin !== location.origin || event.data?.source !== "logo-review-extension") return;
   const message = event.data;
-  if (message.type === "connected") {
+  if (message.type === "connected" || message.type === "layout") {
     extensionConnected = true;
+    changingLayout = false;
+    splitLayout = message.split === true;
+    document.body.classList.toggle("split-layout", splitLayout);
     $["research-controls"].hidden = false;
+    $["split-review"].hidden = typeof message.split !== "boolean";
+    $["split-review"].textContent = splitLayout ? "Restore layout" : "Split review";
+    $["auto-research"].checked = splitLayout || autoResearch;
+    syncControls();
+    if (message.message) error(message.message);
     maybeOpenResearch();
   } else if (message.type === "image" && typeof message.school === "string" && typeof message.image === "string") {
     void receiveResearchImage(message);
+  } else if (message.type === "disconnected") {
+    extensionConnected = false;
+    changingLayout = false;
+    document.body.classList.remove("split-layout");
+    $["research-controls"].hidden = true;
+    $["split-review"].hidden = true;
+    error(message.message);
   } else if (message.type === "error" && typeof message.message === "string") {
     error(message.message);
   }
