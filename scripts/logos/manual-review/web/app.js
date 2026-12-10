@@ -614,6 +614,7 @@ window.addEventListener("message", (event) => {
     splitLayout = message.split === true;
     document.body.classList.toggle("split-layout", splitLayout);
     $["research-controls"].hidden = false;
+    if (message.type === "connected") $["research-image-hint"].hidden = message.imageGesture !== true;
     $["split-review"].hidden = typeof message.split !== "boolean";
     $["split-review"].textContent = splitLayout ? "Restore layout" : "Split review";
     $["auto-research"].checked = splitLayout || autoResearch;

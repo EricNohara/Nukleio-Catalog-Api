@@ -1,11 +1,13 @@
 {
   "manifest_version": 3,
   "name": "School Logo Review",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Open logo research tabs and send a selected image to the local review app.",
-  "permissions": ["contextMenus", "storage"],
+  "permissions": ["contextMenus", "storage", "scripting", "webNavigation"],
+  "host_permissions": ["http://*/*", "https://*/*"],
   "background": {
-    "service_worker": "service-worker.js"
+    "service_worker": "service-worker.js",
+    "type": "module"
   },
   "content_scripts": [
     {

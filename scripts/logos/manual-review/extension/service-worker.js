@@ -1,3 +1,5 @@
+import { enableResearchImageGesture } from "./research-image.js";
+
 const REVIEW_ORIGIN = "http://127.0.0.1:4174";
 const MENU = "send-logo";
 let work = Promise.resolve();
@@ -30,6 +32,39 @@ function siteUrl(value) {
 
 function getTab(id) {
   return id === undefined ? null : chrome.tabs.get(id).catch(() => null);
+}
+
+function sameResearch(left, right) {
+  return Boolean(left && right && left.review === right.review && left.school === right.school && left.query === right.query);
+}
+
+function activeImageOwner(state, tabId) {
+  const owner = state.images[tabId];
+  return owner && sameResearch(owner, state.reviews[owner.review]?.owner) ? owner : null;
+}
+
+async function enableImageGesture(state, tabId, expectedUrl) {
+  const owner = activeImageOwner(state, tabId);
+  if (!owner) return;
+  const tab = await getTab(tabId);
+  if (!siteUrl(tab?.url) || tab.url.startsWith(`${REVIEW_ORIGIN}/`) ||
+    (tab.pendingUrl && tab.pendingUrl !== tab.url) || (expectedUrl && tab.url !== expectedUrl)) return;
+  await chrome.scripting.executeScript({ target: { tabId }, func: enableResearchImageGesture, args: [owner], injectImmediately: true }).catch(() => {});
+}
+
+async function disableImageGestures(state, research) {
+  await Promise.all(Object.entries(state.images).filter(([, owner]) => sameResearch(owner, research))
+    .map(([tabId]) => chrome.tabs.sendMessage(Number(tabId), { type: "disable-research-image" }).catch(() => {})));
+}
+
+async function linkImageTab(tabId, sourceTabId) {
+  if (sourceTabId === undefined) return;
+  const state = await readSession();
+  const owner = state.images[sourceTabId];
+  if (!owner || state.images[tabId]) return;
+  state.images[tabId] = owner;
+  await saveSession(state);
+  await enableImageGesture(state, tabId);
 }
 
 function bounds({ left, top, width, height }) {
@@ -89,6 +124,7 @@ async function openResearch({ school, query, website }, review, state) {
   const { layout } = tabs;
   const panes = layout?.panes;
   const owner = { review: review.id, school, query };
+  if (tabs.owner && !sameResearch(tabs.owner, owner)) await disableImageGestures(state, tabs.owner);
   const searchUrl = `https://www.google.com/search?${new URLSearchParams({ tbm: "isch", q: query })}`;
   const search = await researchTab(tabs.search, searchUrl, review, website ? panes?.search : panes?.right, layout?.searchWindow);
   tabs.search = search.id;
@@ -110,6 +146,7 @@ async function openResearch({ school, query, website }, review, state) {
     if (layout) delete layout.websiteWindow;
   }
   await saveSession(state);
+  await Promise.all([enableImageGesture(state, search.id, searchUrl), website && enableImageGesture(state, tabs.website, website)]);
 }
 
 async function startSplit(request, area, review, state) {
@@ -173,8 +210,8 @@ async function sendToReview(owner, message) {
   await chrome.tabs.sendMessage(tab.id, message).catch(() => {});
 }
 
-async function sendImage(info, tab) {
-  const state = await readSession();
+async function sendImage(info, tab, state) {
+  state ??= await readSession();
   const linked = state.images[tab.id] ?? state.images[tab.openerTabId];
   // Some source sites open the original in a tab without an opener. In that case the app also checks the current school.
   const local = Object.values(state.reviews).filter(({ window, layout }) =>
@@ -206,13 +243,21 @@ chrome.runtime.onInstalled.addListener(() => {
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   const type = message?.type;
+  if (type === "research-image" && sender.frameId === 0 && sender.tab?.id !== undefined && siteUrl(sender.url)) {
+    void ordered(async () => {
+      const state = await readSession();
+      const owner = activeImageOwner(state, sender.tab.id);
+      if (sameResearch(owner, message.owner)) await sendImage({ srcUrl: message.image, pageUrl: sender.url }, sender.tab, state);
+    }).catch(console.error);
+    return;
+  }
   if (!["connect", "open-research", "start-split", "stop-split"].includes(type) || sender.frameId !== 0 ||
     !sender.url?.startsWith(`${REVIEW_ORIGIN}/`) || sender.tab?.id === undefined) return;
   ordered(async () => {
     const state = await readSession();
     const review = await chrome.tabs.get(sender.tab.id);
     const split = () => Boolean(state.reviews[review.id]?.layout);
-    if (type === "connect") return { type: "connected", split: split() };
+    if (type === "connect") return { type: "connected", split: split(), imageGesture: true };
     try {
       if (type === "open-research") {
         await openResearch(researchRequest(message), review, state);
@@ -233,22 +278,29 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   if (info.menuItemId === MENU && tab?.id !== undefined) void ordered(() => sendImage(info, tab)).catch(console.error);
 });
 
+chrome.tabs.onUpdated.addListener((id, change) => {
+  if (!change.url && change.status !== "complete") return;
+  void ordered(async () => enableImageGesture(await readSession(), id)).catch(console.error);
+});
+
 chrome.tabs.onCreated.addListener((tab) => {
   void ordered(async () => {
     const opener = tab.openerTabId ?? (await chrome.tabs.get(tab.id).catch(() => null))?.openerTabId;
-    if (opener === undefined) return;
-    const state = await readSession();
-    const owner = state.images[opener];
-    if (!owner) return;
-    state.images[tab.id] = owner;
-    await saveSession(state);
+    await linkImageTab(tab.id, opener);
   }).catch(console.error);
 });
+
+// A new source tab can inherit Chrome's tab-strip opener from the review app.
+// The navigation event identifies the page that actually opened it.
+chrome.webNavigation.onCreatedNavigationTarget.addListener(({ tabId, sourceTabId }) => {
+  void ordered(() => linkImageTab(tabId, sourceTabId)).catch(console.error);
+}, { url: [{ schemes: ["http", "https"] }] });
 
 chrome.tabs.onRemoved.addListener((id) => {
   void ordered(async () => {
     const state = await readSession();
     if (state.reviews[id]) {
+      await disableImageGestures(state, state.reviews[id].owner);
       delete state.reviews[id];
       for (const [tab, owner] of Object.entries(state.images)) {
         if (owner.review === id) delete state.images[tab];
