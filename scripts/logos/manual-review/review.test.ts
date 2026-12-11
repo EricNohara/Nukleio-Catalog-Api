@@ -1,20 +1,31 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
 import sharp from "sharp";
-import { publishLogo, type School } from "./catalog.js";
+import { publishLogo, publishSchoolLogos, type LogoReview, type LogoRow, type School } from "./catalog.js";
+import { buildLocalLogoUpdates, planLogoSync } from "../sync-school-logos.js";
 import { collectPage, Discovery, insideSchool, newInventory } from "./discovery.js";
 import { Review } from "./review.js";
 import { createReviewServer } from "./server.js";
+import { autoPalette, suggestPalette } from "./palette.js";
 
 function school(id: number, website: string | null = null): School {
   return { id: `id-${id}`, source: "CCD", source_id: `000${id}`, name: `Fixture School ${id}`, normalized_name: `fixture school ${id}`,
     category: "high_school", city: "Boston", state: "MA", website };
+}
+
+function publishedFixture(review: LogoReview): LogoRow {
+  const fields = Object.fromEntries(Object.entries(review.slots).map(([kind, choice]) =>
+    [`${kind}_logo`, choice === null ? null : "key" in choice ? choice.key : `fixture-${kind}`]));
+  const { primary, secondary, mode, source } = review.palette;
+  return { id: "fixture-id", ...fields, logo_reviewed_at: "checked", palette_reviewed_at: "checked",
+    primary_color: primary, secondary_color: secondary, palette_mode: mode, palette_source: source };
 }
 
 test("ranks image references, groups responsive variants, and finds branding pages inside the school section", () => {
@@ -71,7 +82,7 @@ test("prepares the next batch while bounded fallback scans are still running", a
     await fallbacks;
     fallbackCount--;
   };
-  const review = new Review(schools, storage, async () => "fixture-key", discovery);
+  const review = new Review(schools, storage, async (_record, logos) => publishedFixture(logos), discovery);
   try {
     review.start();
     await until(() => started.length === 10);
@@ -81,7 +92,7 @@ test("prepares the next batch while bounded fallback scans are still running", a
     await until(() => started.length === 40 && review.summary().next?.ready === 20 && review.summary().next?.scanning === 0 && fallbackCount === 6);
     assert.deepEqual(review.summary().next, { total: 20, ready: 20, scanning: 0, manual: 0 });
     const first = review.summary().batch!;
-    for (const row of first.schools) review.setNoLogo(row.id, first.id);
+    for (const row of first.schools) review.finishSchool(row.id, first.id);
     review.submit(first.id);
     const promoted = review.detail("id-20");
     assert.equal(promoted.reviewable, true);
@@ -89,6 +100,7 @@ test("prepares the next batch while bounded fallback scans are still running", a
     assert.deepEqual(promoted.assets.map(({ id }) => id), Array.from({ length: 25 }, (_, i) => `home-${i}`));
     assert.equal((await sharp(await review.image("id-20", "home-0", false)).metadata()).format, "webp");
     assert.equal(mostFallbacks, 6);
+    await until(() => review.summary().published === 20);
   } finally {
     wakeHomepages();
     wakeFallbacks();
@@ -162,7 +174,8 @@ test("manual upload and no-logo decisions survive batch handoff and publish retr
   const storage = await mkdtemp(path.join(tmpdir(), "nukleio-logo-review-"));
   const schools = Array.from({ length: 21 }, (_, index) => school(index));
   const image = await sharp({ create: { width: 32, height: 32, channels: 4, background: "#17654f" } }).png().toBuffer();
-  let active = new Review(schools, storage, async (_record, _file, progress) => {
+  let active = new Review(schools, storage, async (record, logos, progress) => {
+    if (record.source_id !== schools[0].source_id) return publishedFixture(logos);
     progress?.("Uploading image to R2");
     throw new Error("Fixture Cloudflare failure");
   });
@@ -186,9 +199,9 @@ test("manual upload and no-logo decisions survive batch handoff and publish retr
     assert.equal(rejected.status, 403);
     const canceled = await (await fetch(endpoint("stage"), upload)).json();
     assert.equal((await fetch(endpoint("discard-staged", { ...scope, staged: canceled.staged }), { method: "POST", headers })).status, 200);
-    assert.equal((await fetch(endpoint("select", { ...scope, staged: canceled.staged }), { method: "POST", headers })).status, 409);
+    assert.equal((await fetch(endpoint("select", { ...scope, kind: "lettermark", staged: canceled.staged }), { method: "POST", headers })).status, 409);
     const preview = await (await fetch(endpoint("stage"), upload)).json();
-    const params = { ...scope, staged: preview.staged };
+    const params = { ...scope, kind: "lettermark", staged: preview.staged };
     const previewBytes = Buffer.from(await (await fetch(endpoint("staged", params))).arrayBuffer());
     assert.equal((await sharp(previewBytes).metadata()).format, "webp");
     assert.equal(active.summary().batch?.schools[0].decision, undefined);
@@ -196,35 +209,43 @@ test("manual upload and no-logo decisions survive batch handoff and publish retr
     assert.equal(wrongSchool.status, 409);
     const selected = await fetch(endpoint("select", params), { method: "POST", headers });
     assert.equal(selected.status, 200);
-    assert.deepEqual(active.selected(schools[0].id), previewBytes);
-    for (const record of schools.slice(1, 20)) active.setNoLogo(record.id, batch);
+    assert.deepEqual(await active.savedLogo(schools[0].id, "lettermark"), previewBytes);
+    assert.equal(active.summary().batch?.schools[0].decision, "logo");
+    assert.deepEqual(active.detail(schools[0].id).slots.map(({ status }) => status), ["saved", "open", "open"]);
+    for (const record of schools.slice(1, 20)) active.finishSchool(record.id, batch);
     active.submit(batch);
-    await until(() => active.summary().failures.length === 1);
-    assert.deepEqual(active.summary().publishProgress, { total: 1, processed: 1, failed: 1 });
+    await until(() => active.summary().failures.length === 1 && active.summary().published === 19);
+    assert.deepEqual(active.summary().publishProgress, { total: 20, processed: 20, failed: 1 });
     assert.match(active.summary().failures[0].error!, /Uploading image to R2 failed/);
-    assert.equal(active.summary().publishLog[0].failed, true);
+    assert.ok(active.summary().publishLog.some((event) => event.failed));
     assert.equal(active.summary().batch?.schools[0].id, schools[20].id);
     await active.close();
 
     const reimported = schools.map((record) => ({ ...record, id: `${record.id}-reimported` }));
-    active = new Review(reimported, storage, async (record, file) => {
-      assert.equal(record.source_id, schools[0].source_id);
-      assert.equal((await sharp(await readFile(file)).metadata()).format, "webp");
-      return "fixture-key";
+    active = new Review(reimported, storage, async (record, logos) => {
+      if (record.source_id === schools[0].source_id) {
+        const choice = logos.slots.lettermark;
+        assert.ok(choice && "file" in choice);
+        assert.equal((await sharp(await readFile(choice.file)).metadata()).format, "webp");
+        assert.equal(logos.slots.seal, null);
+        assert.equal(logos.slots.symbol, null);
+      }
+      return publishedFixture(logos);
     });
     active.start();
     active.retry();
-    await until(() => active.summary().published === 1);
+    await until(() => active.summary().published === 20);
     assert.deepEqual(active.summary().publishProgress, { total: 1, processed: 1, failed: 0 });
     assert.equal(active.summary().failures.length, 0);
     assert.match(active.summary().publishLog[0].text, /Published Fixture School 0/);
-    assert.ok(active.summary().publishLog.some((event) => event.text === "Queued 1 logo for retry."));
+    assert.ok(active.summary().publishLog.some((event) => event.text === "Queued 1 school for retry."));
     const next = active.summary().batch;
     assert.ok(next);
     assert.equal(next.schools.length, 1);
-    active.setNoLogo(reimported[20].id, next.id);
+    active.finishSchool(reimported[20].id, next.id);
     active.submit(next.id);
     assert.equal(active.summary().batch, undefined);
+    await until(() => active.summary().published === 21);
   } finally {
     server.close();
     await active.close();
@@ -237,23 +258,24 @@ test("unfinished edits survive restart and finished logos publish with the next 
   const schools = Array.from({ length: 21 }, (_, index) => school(index));
   const image = await sharp({ create: { width: 32, height: 32, channels: 4, background: "#17654f" } }).png().toBuffer();
   const published: string[] = [];
-  const publish: typeof publishLogo = async (record) => {
-    published.push(record.source_id);
-    return "fixture-key";
+  const publish: typeof publishSchoolLogos = async (record, logos) => {
+    if (Object.values(logos.slots).some(Boolean)) published.push(record.source_id);
+    return publishedFixture(logos);
   };
   let review = new Review(schools, storage, publish);
   try {
     review.start();
     const [first, second, third, selected] = schools;
     const firstBatch = review.summary().batch!;
+    await saveUpload(review, first.id, firstBatch.id, image);
     review.finishLater(first.id, firstBatch.id);
     review.finishLater(second.id, firstBatch.id);
     review.finishLater(third.id, firstBatch.id);
     assert.throws(() => review.submit(firstBatch.id), /Review the remaining schools/);
     await confirmUpload(review, selected.id, firstBatch.id, image);
-    for (const record of schools.slice(4, 20)) review.setNoLogo(record.id, firstBatch.id);
+    for (const record of schools.slice(4, 20)) review.finishSchool(record.id, firstBatch.id);
     review.submit(firstBatch.id);
-    await until(() => review.summary().published === 1);
+    await until(() => review.summary().published === 17);
     assert.deepEqual(published, [selected.source_id]);
     await review.close();
 
@@ -264,26 +286,27 @@ test("unfinished edits survive restart and finished logos publish with the next 
     assert.deepEqual(review.summary().followUps.map(({ id, decision }) => [id, decision]),
       [[first.id, "deferred"], [second.id, "deferred"], [third.id, "deferred"]]);
     assert.equal(review.detail(first.id).school.name, first.name);
+    assert.equal(review.detail(first.id).slots[0].status, "saved");
     await confirmUpload(review, first.id, next.id, image);
     assert.equal(review.detail(first.id).readyFollowUp, true);
-    review.clear(first.id, next.id);
+    review.clear(first.id, next.id, "lettermark");
     assert.equal(review.detail(first.id).decided, "deferred");
     await confirmUpload(review, first.id, next.id, image);
     assert.deepEqual(published, [selected.source_id]);
-    review.setNoLogo(schools[20].id, next.id);
+    review.finishSchool(schools[20].id, next.id);
     review.submit(next.id);
-    await until(() => review.summary().published === 2);
+    await until(() => review.summary().published === 19);
     assert.equal(review.summary().batch, undefined);
     assert.deepEqual(published, [selected.source_id, first.source_id]);
 
     await confirmUpload(review, second.id, "", image);
-    review.setNoLogo(third.id, "");
-    assert.deepEqual(review.summary().followUps.map(({ id, decision }) => [id, decision]), [[second.id, "logo"]]);
+    review.finishSchool(third.id, "");
+    assert.deepEqual(review.summary().followUps.map(({ id, decision }) => [id, decision]), [[second.id, "logo"], [third.id, "no-logo"]]);
     review.submitReady();
-    await until(() => review.summary().published === 3);
+    await until(() => review.summary().published === 21);
     assert.deepEqual(published, [selected.source_id, first.source_id, second.source_id]);
     assert.deepEqual(review.summary().followUps, []);
-    assert.throws(() => review.submitReady(), /no finished follow-up logos/);
+    assert.throws(() => review.submitReady(), /no finished follow-up schools/);
   } finally {
     await review.close();
     await rm(storage, { recursive: true, force: true });
@@ -291,8 +314,13 @@ test("unfinished edits survive restart and finished logos publish with the next 
 });
 
 async function confirmUpload(review: Review, school: string, batch: string, upload: Buffer): Promise<void> {
+  await saveUpload(review, school, batch, upload);
+  review.finishSchool(school, batch);
+}
+
+async function saveUpload(review: Review, school: string, batch: string, upload: Buffer): Promise<void> {
   const staged = await review.stageImage(school, batch, { upload });
-  await review.select(school, batch, { staged });
+  await review.select(school, batch, "lettermark", { staged });
 }
 
 test("publishes the same R2 key to rows with different local and remote IDs", async () => {
@@ -331,6 +359,145 @@ test("publishes the same R2 key to rows with different local and remote IDs", as
   assert.deepEqual(steps, ["Checking remote D1", "Updating local D1"]);
   assert.equal(uploaded, 1);
   assert.equal(writtenLocally, true);
+});
+
+test("opens existing schools first, preserves legacy drafts and skips, and reuses the old default", async () => {
+  const storage = await mkdtemp(path.join(tmpdir(), "nukleio-logo-backfill-"));
+  const existing = { ...school(1), logo_key: "published/default.webp" };
+  const legacy = school(2);
+  const image = await sharp({ create: { width: 24, height: 24, channels: 4, background: "#17654f" } }).webp().toBuffer();
+  const jobs = new Map<string, LogoReview>();
+  await mkdir(path.join(storage, "selected"));
+  await writeFile(path.join(storage, "selected", "legacy.webp"), image);
+  await writeFile(path.join(storage, "review.json"), JSON.stringify({ decisions: {
+    [JSON.stringify([legacy.source, legacy.source_id])]: { ...legacy, kind: "logo", status: "draft", file: "legacy.webp" },
+    [JSON.stringify([school(3).source, school(3).source_id])]: { kind: "no-logo" },
+  } }));
+  const upgraded = new Review([school(0), existing, legacy, school(3)], storage, async (record, logos) => {
+    jobs.set(record.source_id, logos);
+    return publishedFixture(logos);
+  }, undefined, async (key) => {
+    assert.equal(key, existing.logo_key);
+    return image;
+  });
+  try {
+    upgraded.start();
+    const initial = upgraded.summary().batch!;
+    assert.equal(initial.existing, true);
+    assert.deepEqual(initial.schools.map(({ id }) => id), [existing.id, legacy.id]);
+    assert.deepEqual(await upgraded.savedLogo(existing.id, "existing"), image);
+    assert.ok(upgraded.detail(existing.id).existing?.url);
+    await upgraded.useExisting(existing.id, initial.id, "seal");
+    assert.equal(upgraded.detail(existing.id).slots[1].status, "saved");
+    assert.equal(upgraded.detail(existing.id).decided, "logo");
+    assert.deepEqual(upgraded.detail(existing.id).slots.map(({ status }) => status), ["open", "saved", "open"]);
+    await upgraded.useExisting(legacy.id, initial.id, "symbol");
+    upgraded.submit(initial.id);
+    assert.deepEqual(upgraded.summary().batch?.schools.map(({ id }) => id), [school(0).id]);
+    assert.equal(upgraded.summary().batch?.existing, false);
+    await until(() => upgraded.summary().published === 2);
+    assert.deepEqual(jobs.get(existing.source_id)?.slots.seal, { key: existing.logo_key });
+    assert.equal(jobs.get(existing.source_id)?.palette.source, "seal");
+    assert.deepEqual(jobs.get(legacy.source_id)?.slots.symbol, { file: path.join(storage, "selected", "legacy.webp") });
+  } finally {
+    await upgraded.close();
+    await rm(storage, { recursive: true, force: true });
+  }
+});
+
+test("migration, publishing, and sync preserve typed keys and palettes across different school IDs", async () => {
+  const remote = new DatabaseSync(":memory:");
+  const local = new DatabaseSync(":memory:");
+  const other = new DatabaseSync(":memory:");
+  const { source, source_id } = school(1);
+  const key = "education/high-schools/original.webp";
+  const bootstrap = await readFile(path.join(import.meta.dirname, "../../../migrations/0001_initial_schema.sql"), "utf8");
+  const slotsMigration = await readFile(path.join(import.meta.dirname, "../../../migrations/0005_school_logo_slots.sql"), "utf8");
+  const migration = await readFile(path.join(import.meta.dirname, "../../../migrations/0006_school_logo_fields_and_palette.sql"), "utf8");
+  const file = fileURLToPath(import.meta.url);
+  const uploaded: string[] = [];
+  async function sql(db: DatabaseSync, value: string) {
+    return db.prepare(value).all() as LogoRow[];
+  }
+  try {
+    for (const [db, id] of [[remote, "remote-id"], [local, "local-id"], [other, "other-id"]] as const) {
+      db.exec(bootstrap);
+      db.prepare(`INSERT INTO educational_institutions (id, source, source_id, name, normalized_name, category, logo_key)
+VALUES (?, ?, ?, 'Fixture School', 'fixture school', 'high_school', ?)`).run(id, source, source_id, key);
+      db.exec(slotsMigration);
+      if (db !== other) {
+        db.prepare("INSERT INTO school_logo_slots (school_id, kind, logo_key) VALUES (?, 'lettermark', NULL), (?, 'seal', ?), (?, 'symbol', NULL)").run(id, id, key, id);
+      }
+      db.exec(migration);
+      const copied = db.prepare("SELECT logo_key, seal_logo, logo_reviewed_at, palette_reviewed_at FROM educational_institutions").get()!;
+      assert.equal(copied.logo_key, key);
+      assert.equal(copied.seal_logo, db === other ? null : key);
+      assert.equal(Boolean(copied.logo_reviewed_at), db !== other);
+      assert.equal(copied.palette_reviewed_at, null);
+    }
+    const store = { remote: (value: string) => sql(remote, value), local: (value: string) => sql(local, value),
+      async upload(object: string) { uploaded.push(object); } };
+    const palette = { primary: "#175694", secondary: null, mode: "manual", source: "lettermark" } as const;
+    const review: LogoReview = { slots: { lettermark: { file }, seal: { key }, symbol: null }, palette };
+    const published = await publishSchoolLogos(school(1), review, undefined, store);
+    assert.equal(published.logo_key, key);
+    assert.equal(uploaded.length, 1);
+    assert.equal(published.lettermark_logo, uploaded[0]);
+    assert.equal(published.seal_logo, key);
+    assert.equal(published.symbol_logo, null);
+    assert.equal(published.palette_source_key, uploaded[0]);
+    assert.equal(published.primary_color, palette.primary);
+    assert.equal(local.prepare("SELECT lettermark_logo FROM educational_institutions WHERE id = 'local-id'").get()?.lettermark_logo, uploaded[0]);
+    await publishSchoolLogos(school(1), { ...review, palette: { ...palette, primary: "#ffffff" } }, undefined, store);
+    assert.equal(uploaded.length, 1);
+    assert.equal(remote.prepare("SELECT primary_color FROM educational_institutions").get()?.primary_color, palette.primary);
+    const plan = planLogoSync([{ ...published, source, source_id }], [{ source, source_id, logo_key: key }]);
+    other.exec(buildLocalLogoUpdates(plan.updates));
+    const synced = other.prepare("SELECT logo_key, symbol_logo, primary_color FROM educational_institutions WHERE id = 'other-id'").get()!;
+    assert.equal(synced.logo_key, key);
+    assert.equal(synced.symbol_logo, null);
+    assert.equal(synced.primary_color, palette.primary);
+  } finally {
+    remote.close();
+    local.close();
+    other.close();
+  }
+});
+
+test("recommends meaningful colors past a monochrome lettermark and accepts an explicit palette override", async () => {
+  const fixture = (content: string) => Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64">${content}</svg>`);
+  const lettermark = fixture('<rect width="64" height="64" fill="white"/><rect x="16" y="16" width="32" height="32" fill="#111111"/>');
+  const symbol = fixture('<rect x="10" y="10" width="29" height="44" fill="#16417a"/><rect x="39" y="10" width="15" height="44" fill="#f8aa29"/>');
+  const seal = fixture('<rect width="64" height="64" fill="#40703e"/>');
+  const suggestions = { lettermark: await suggestPalette(lettermark), symbol: await suggestPalette(symbol), seal: await suggestPalette(seal) };
+  assert.equal(suggestions.lettermark.primary, "#111111");
+  assert.equal(suggestions.lettermark.secondary, null);
+  assert.deepEqual(autoPalette(suggestions), { primary: "#16417a", secondary: "#f8aa29", mode: "auto", source: "symbol" });
+
+  const storage = await mkdtemp(path.join(tmpdir(), "nukleio-logo-color-only-"));
+  const typed = { ...school(1), logo_reviewed_at: "checked", logo_key: "old.webp", lettermark_logo: "old.webp", symbol_logo: "mascot.webp", seal_logo: null };
+  const jobs: LogoReview[] = [];
+  const review = new Review([school(0), typed], storage, async (_school, logos) => {
+    jobs.push(logos);
+    return publishedFixture(logos);
+  }, undefined, async (key) => key === "old.webp" ? lettermark : symbol);
+  try {
+    review.start();
+    const batch = review.summary().batch!;
+    assert.equal(batch.existing, true);
+    assert.equal(review.detail(typed.id).decided, undefined);
+    await until(() => review.detail(typed.id).palette.ready);
+    assert.equal(review.detail(typed.id).palette.value.source, "symbol");
+    await review.editPalette(typed.id, batch.id, "lettermark", { mode: "manual", primary: "#004466", secondary: null });
+    review.submit(batch.id);
+    await until(() => review.summary().published === 1);
+    assert.equal(review.summary().batch?.existing, false);
+    assert.deepEqual(jobs[0].palette, { primary: "#004466", secondary: null, mode: "manual", source: "lettermark" });
+    assert.deepEqual(jobs[0].slots, { lettermark: { key: "old.webp" }, seal: null, symbol: { key: "mascot.webp" } });
+  } finally {
+    await review.close();
+    await rm(storage, { recursive: true, force: true });
+  }
 });
 
 async function until(predicate: () => boolean): Promise<void> {

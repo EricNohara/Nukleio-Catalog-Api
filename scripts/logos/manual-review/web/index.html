@@ -29,7 +29,7 @@
   <div class="layout">
     <aside class="sidebar" aria-label="Batch queue">
       <div class="queue-header">
-        <h2>Current batch</h2>
+        <h2 id="queue-title">Current batch</h2>
         <span id="progress-text"></span>
         <progress id="progress" value="0" max="1" aria-label="Batch review progress"></progress>
       </div>
@@ -71,41 +71,57 @@
             <p class="muted" id="location"></p>
           </div>
           <div class="school-actions">
-            <button id="resume-batch" hidden>Resume batch</button>
             <button id="finish-later" class="secondary">Finish later</button>
-            <button id="no-logo" class="secondary">Skip — no logo</button>
+            <button id="next-school" class="primary" aria-keyshortcuts="Enter">Next school <kbd>Enter</kbd></button>
           </div>
         </header>
-        <div class="context">
-          <div class="website-row">
-            <a id="website" target="_blank" rel="noopener noreferrer"></a>
-            <span id="no-website" class="muted">No website on record</span>
-            <details id="record-details"><summary>School details</summary><dl id="school-details"></dl></details>
+        <section class="logo-review" aria-label="Logo assignments">
+          <div id="existing-logo" class="existing-logo" hidden>
+            <button id="inspect-existing" aria-label="Preview previously saved logo"><img id="existing-image" class="image-matte" alt=""></button>
+            <div><strong>Previously saved</strong><span id="legacy-suggestion" class="muted"></span></div>
+            <button id="use-existing" aria-keyshortcuts="E"><span id="use-existing-label">Use as Lettermark</span> <kbd>E</kbd></button>
+            <button id="retire-existing" class="secondary">Retire legacy logo</button>
           </div>
-          <div class="search-row">
-            <label for="search">Logo search</label>
-            <div class="search-controls">
-              <input id="search" type="text" spellcheck="false" autocomplete="off">
-              <button id="copy">Copy</button>
-              <a id="image-search" class="button" target="_blank" rel="noopener noreferrer">Search Google Images ↗</a>
+          <div id="retired-logo" class="undo-notice" hidden><span>Legacy logo retired.</span><button id="restore-existing">Undo</button></div>
+          <div id="logo-slots" class="logo-slots" role="group" aria-label="Logo types"></div>
+          <div id="school-palette" class="school-palette" hidden>
+            <div class="palette-heading"><strong>School palette</strong><span id="palette-description" class="muted"></span></div>
+            <div class="school-colors" aria-label="Colors to publish">
+              <span><i id="school-primary-swatch" class="swatch"></i><span id="school-primary"></span></span>
+              <span><i id="school-secondary-swatch" class="swatch"></i><span id="school-secondary"></span></span>
             </div>
-            <span id="copy-status" class="sr-only" aria-live="polite"></span>
+            <button id="reset-palette" class="secondary" hidden>Reset to auto</button>
           </div>
-          <div id="research-controls" class="research-controls" hidden>
-            <label><input id="auto-research" type="checkbox" checked> Auto-open research tabs</label>
-            <button id="open-research">Open research tabs</button>
-            <span id="research-image-hint" class="muted" hidden>Shift+click a research image to preview it here.</span>
+        </section>
+        <div class="context">
+          <div class="quick-tools">
+            <a id="website" target="_blank" rel="noopener noreferrer"></a>
+            <a id="image-search" target="_blank" rel="noopener noreferrer">Google Images ↗</a>
+            <div id="drop-zone" class="drop-zone" aria-label="Drop an image on Upload image">
+              <button id="upload-button" title="Upload an image, or paste or drop it here">Upload image</button>
+              <span id="upload-hint" class="sr-only" aria-live="polite"></span>
+              <input type="file" id="upload" accept="image/*,.ico,.svg" hidden>
+            </div>
+            <span id="research-image-hint" class="muted" hidden>Shift+click to preview</span>
           </div>
-          <div id="drop-zone" class="drop-zone" tabindex="0" aria-label="Paste or drop an image">
-            <div><strong>Paste or drop an image</strong><span id="upload-hint" class="muted" aria-live="polite">Copy an image or its address and paste it here.</span></div>
-            <button id="upload-button">Upload image</button>
-            <input type="file" id="upload" accept="image/*,.ico,.svg" hidden>
-          </div>
-        </div>
-        <div id="decision" class="feedback decision" hidden>
-          <img id="selected-image" class="image-matte" alt="Selected logo" hidden>
-          <span id="decision-text"></span>
-          <button id="clear" class="secondary">Clear decision</button>
+          <details id="research-tools">
+            <summary>Research tools</summary>
+            <div class="research-options">
+              <div class="search-row">
+                <label for="search">Logo search</label>
+                <div class="search-controls">
+                  <input id="search" type="text" spellcheck="false" autocomplete="off">
+                  <button id="copy">Copy</button>
+                </div>
+                <span id="copy-status" class="sr-only" aria-live="polite"></span>
+              </div>
+              <div id="research-controls" class="research-controls" hidden>
+                <label><input id="auto-research" type="checkbox" checked> Auto-open research tabs</label>
+                <button id="open-research">Open research tabs</button>
+              </div>
+              <details id="record-details"><summary>School details</summary><dl id="school-details"></dl></details>
+            </div>
+          </details>
         </div>
         <section class="assets" aria-labelledby="assets-heading">
           <div class="section-header">
@@ -119,9 +135,7 @@
             </label>
           </div>
           <div id="asset-grid" class="asset-grid"></div>
-          <p id="asset-notes" class="muted asset-notes" hidden></p>
-          <div class="asset-actions">
-          </div>
+          <details id="asset-notes-section" class="asset-notes" hidden><summary>Collection details</summary><p id="asset-notes" class="muted"></p></details>
         </section>
       </section>
     </main>
@@ -137,9 +151,31 @@
         <option value="dark">Charcoal</option>
       </select>
     </label>
+    <div class="preview-assignment">
+      <div id="preview-slots" role="group" aria-label="Save as logo type"></div>
+    </div>
+    <div class="preview-palette" aria-label="Image palette">
+      <div class="palette-heading"><strong>Image palette</strong><span id="image-palette-state" class="muted"></span></div>
+      <div class="preview-colors">
+        <div class="color-entry">
+          <label for="primary-hex">Primary</label>
+          <button id="pick-primary" class="swatch" aria-label="Pick primary color from image" aria-pressed="false" title="Eyedropper · pick primary from image"></button>
+          <input id="primary-hex" type="text" maxlength="7" placeholder="None" spellcheck="false" autocomplete="off">
+        </div>
+        <div class="color-entry">
+          <label for="secondary-hex">Secondary</label>
+          <button id="pick-secondary" class="swatch" aria-label="Pick secondary color from image" aria-pressed="false" title="Eyedropper · pick secondary from image"></button>
+          <input id="secondary-hex" type="text" maxlength="7" placeholder="None" spellcheck="false" autocomplete="off">
+        </div>
+        <button id="use-palette" aria-pressed="false">Use this palette</button>
+      </div>
+      <p id="picker-status" class="muted" role="status">Click a swatch to pick a pixel from the logo.</p>
+      <p id="preview-school-palette" class="muted"></p>
+    </div>
     <div class="dialog-actions">
       <a id="original" target="_blank" rel="noopener noreferrer">Open source ↗</a>
-      <span id="confirm-keys" class="muted" hidden><kbd>Enter</kbd> to use · <kbd>Esc</kbd> to cancel</span>
+      <button id="clear" class="secondary" hidden>Clear slot</button>
+      <span id="confirm-keys" class="muted"><kbd>Enter</kbd> to save · <kbd>Esc</kbd> to cancel</span>
       <button id="choose-preview" class="primary">Use this logo</button>
     </div>
   </dialog>

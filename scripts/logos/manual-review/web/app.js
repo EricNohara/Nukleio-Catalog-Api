@@ -1,6 +1,15 @@
 const byId = (id) => document.getElementById(id);
 const $ = Object.fromEntries([...document.querySelectorAll("[id]")].map((node) => [node.id, node]));
 const shownAssets = new Set();
+const logoTypes = { lettermark: "Lettermark", seal: "Seal", symbol: "Symbol logo" };
+const logoKinds = Object.keys(logoTypes);
+const slotControls = new Map();
+const colors = ["primary", "secondary"];
+const picker = document.createElement("canvas");
+picker.width = picker.height = 1;
+const pickerPixels = picker.getContext("2d", { willReadFrequently: true });
+let pickingColor;
+let activeKind = logoKinds[0];
 const researchPreference = "logo-review:auto-research";
 const sample = document.createElement("canvas");
 const pixels = sample.getContext("2d", { willReadFrequently: true });
@@ -128,7 +137,12 @@ function syncControls() {
   const rows = state?.batch?.schools ?? [];
   const complete = rows.length > 0 && rows.every((school) => school.decision);
   $.publish.disabled = busy || !complete;
-  for (const id of ["no-logo", "finish-later", "resume-batch", "publish-ready", "upload-button", "clear", "retry", "choose-preview"]) byId(id).disabled = busy;
+  for (const id of ["inspect-existing", "use-existing", "retire-existing", "restore-existing", "finish-later",
+    "publish-ready", "upload-button", "clear", "retry", "choose-preview", "reset-palette"]) byId(id).disabled = busy;
+  for (const { pick, inspect, preview } of slotControls.values()) {
+    pick.disabled = inspect.disabled = preview.disabled = busy;
+  }
+  $["next-school"].disabled = busy || !schoolData?.palette.ready || Boolean(schoolData.existing);
   $["open-research"].disabled = busy || changingLayout;
   $["split-review"].disabled = busy || changingLayout || (!splitLayout && !schoolData);
   $["auto-research"].disabled = splitLayout || changingLayout;
@@ -184,8 +198,9 @@ function renderState() {
   const rows = state.batch?.schools ?? [];
   const followUps = state.followUps ?? [];
   const waiting = followUps.filter((school) => school.decision === "deferred");
-  const ready = followUps.filter((school) => school.decision === "logo");
+  const ready = followUps.filter((school) => school.decision !== "deferred");
   const done = rows.filter((school) => school.decision).length;
+  $["queue-title"].textContent = state.batch?.existing ? "Existing logos" : "New schools";
   $.progress.max = Math.max(rows.length, 1);
   $.progress.value = done;
   $["progress-text"].textContent = `${done} / ${rows.length} reviewed`;
@@ -299,13 +314,161 @@ async function receiveResearchImage({ school, image, page, linked }) {
   }
 }
 
+function createLogoControls() {
+  for (const [index, kind] of logoKinds.entries()) {
+    const label = logoTypes[kind];
+    const card = element("div", "logo-slot");
+    const pick = element("button", "slot-pick");
+    pick.setAttribute("aria-keyshortcuts", String(index + 1));
+    const name = element("span", "slot-label");
+    const title = element("strong", "", `${index + 1} ${label}`);
+    const status = element("small");
+    name.append(title, status);
+    const image = element("img", "image-matte");
+    image.alt = "";
+    image.hidden = true;
+    image.addEventListener("load", () => chooseBackground(image, image));
+    pick.append(image, name);
+    pick.addEventListener("click", () => activateSlot(kind));
+    const inspect = element("button", "slot-preview", "◎");
+    inspect.setAttribute("aria-label", `Preview ${label.toLowerCase()} and its colors`);
+    inspect.title = `Preview ${label.toLowerCase()} and its colors`;
+    inspect.addEventListener("click", () => showSavedLogo(kind));
+    card.append(pick, inspect);
+    $["logo-slots"].append(card);
+    const preview = element("button", "", `${index + 1} ${label}`);
+    preview.addEventListener("click", () => activateSlot(kind));
+    $["preview-slots"].append(preview);
+    slotControls.set(kind, { pick, inspect, image, status, preview });
+  }
+}
+
+function setThumbnail(image, url) {
+  image.hidden = !url;
+  if (!url || image.getAttribute("src") === url) return;
+  delete image.dataset.autoBackground;
+  image.src = url;
+}
+
+function renderLogoControls(data) {
+  for (const slot of data.slots) {
+    const { pick, inspect, image, status } = slotControls.get(slot.kind);
+    pick.setAttribute("aria-pressed", String(slot.kind === activeKind));
+    const text = slot.status === "saved" ? "Saved" : "Optional";
+    if (status.textContent !== text) status.textContent = text;
+    setThumbnail(image, slot.url);
+    inspect.hidden = slot.status !== "saved";
+  }
+  $["existing-logo"].hidden = !data.existing;
+  setThumbnail($["existing-image"], data.existing?.url);
+  $["retired-logo"].hidden = !data.retiredLegacy;
+  const oldColors = [data.existing?.suggestion?.primary, data.existing?.suggestion?.secondary].filter(Boolean);
+  $["legacy-suggestion"].textContent = oldColors.join(" · ");
+  $["use-existing-label"].textContent = `Use as ${logoTypes[activeKind]}`;
+  const hasSaved = data.slots.some((slot) => slot.status === "saved");
+  $["next-school"].title = data.existing ? "Assign or retire the previously saved logo first" :
+    "Finish this school and leave unused logo types blank";
+  $["school-palette"].hidden = !hasSaved;
+  const { value, ready } = data.palette;
+  $["palette-description"].textContent = !ready ? "Preparing suggestions…" : value.mode === "manual" ? `Manually edited${value.source ? ` · ${logoTypes[value.source]}` : ""}` :
+    value.source ? `${value.mode === "auto" ? "Auto · " : "Selected · "}${logoTypes[value.source]}` : "No colors suggested";
+  for (const color of colors) {
+    setSwatch($[`school-${color}-swatch`], value[color]);
+    $[`school-${color}`].textContent = value[color] ?? "None";
+  }
+  $["reset-palette"].hidden = value.mode === "auto";
+}
+
+function renderPreviewChoices() {
+  for (const [kind, { preview }] of slotControls) preview.setAttribute("aria-pressed", String(kind === previewSelection.kind));
+  $["preview-slots"].hidden = Boolean(previewSelection.saved);
+  $.clear.hidden = !previewSelection.clearable;
+  $["choose-preview"].textContent = previewSelection.saved ? (previewSelection.edit ? "Save colors" : "Done") :
+    `Save ${logoTypes[previewSelection.kind].toLowerCase()}`;
+  renderProposedPalette();
+}
+
+function activateSlot(kind) {
+  if (busy) return;
+  if ($["preview-dialog"].open && previewSelection) {
+    if (previewSelection.saved) return;
+    previewSelection.kind = kind;
+    renderPreviewChoices();
+    $["choose-preview"].focus();
+  } else if (schoolData) {
+    activeKind = kind;
+    renderLogoControls(schoolData);
+  }
+}
+
+function setSwatch(swatch, hex) {
+  swatch.toggleAttribute("data-empty", !hex);
+  if (hex) swatch.style.setProperty("--swatch-color", hex);
+  else swatch.style.removeProperty("--swatch-color");
+}
+
+function normalizeHex(text) {
+  const value = text.trim().toLowerCase().replace(/^#/, "");
+  if (!value) return "";
+  return /^[0-9a-f]{6}$/.test(value) ? `#${value}` : null;
+}
+
+function renderImagePalette() {
+  const selection = previewSelection;
+  const { suggestion, edit } = selection;
+  const value = edit?.mode === "manual" ? edit : suggestion;
+  for (const color of colors) {
+    $[`${color}-hex`].value = value?.[color] ?? "";
+    setSwatch($[`pick-${color}`], normalizeHex(value?.[color] ?? ""));
+  }
+  $["use-palette"].disabled = !suggestion?.primary;
+  $["use-palette"].setAttribute("aria-pressed", String(edit?.mode === "source"));
+  $["image-palette-state"].textContent = edit?.mode === "manual" ? "Edited" : edit?.mode === "source" ? "Selected for the school" :
+    !suggestion ? "Preparing colors…" : suggestion.primary ? "Suggested" : "No colors suggested";
+  renderProposedPalette();
+}
+
+function renderProposedPalette() {
+  if (!schoolData || !previewSelection) return;
+  const { suggestion, saved, kind, edit } = previewSelection;
+  const current = schoolData.palette.value;
+  let projected = current;
+  if (edit) {
+    projected = { ...(edit.mode === "manual" ? edit : suggestion), mode: edit.mode, source: kind };
+  } else if (!saved && current.mode === "auto") {
+    const candidates = new Map(schoolData.slots.filter((slot) => slot.status === "saved").map((slot) => [slot.kind, slot.suggestion]));
+    candidates.set(kind, suggestion);
+    if ([...candidates.values()].some((candidate) => candidate === undefined)) {
+      $["preview-school-palette"].textContent = "School palette · Preparing suggestions…";
+      return;
+    }
+    let source = null;
+    for (const type of schoolData.palettePriority) {
+      if ((candidates.get(type)?.quality ?? 0) > (candidates.get(source)?.quality ?? 0)) source = type;
+    }
+    projected = { ...candidates.get(source), source, mode: "auto" };
+  }
+  const values = colors.map((color) => normalizeHex(projected[color] ?? "") || "None").join(" / ");
+  const label = projected.mode === "manual" ? "Edited" : projected.source ? logoTypes[projected.source] : "No colors";
+  $["preview-school-palette"].textContent = `School palette · ${label} · ${values}`;
+}
+
+async function showSavedLogo(kind) {
+  if (!schoolData || busy || $["preview-dialog"].open) return;
+  const legacy = kind === "existing";
+  const logo = legacy ? schoolData.existing : schoolData.slots.find((slot) => slot.kind === kind);
+  if (!logo?.url) return;
+  const selection = { school: schoolId, kind: legacy ? activeKind : kind, existing: legacy, saved: !legacy,
+    suggestion: logo.suggestion, clearable: logo.editable };
+  openImagePreview(selection, { image: logo.url, description: legacy ? "Previously saved logo" : logoTypes[kind], confirm: true });
+  if (!selection.suggestion) await loadImagePalette(selection, { school: schoolId, kind });
+}
+
 function renderSchool(data, changed) {
-  const { school, decided, readyFollowUp } = data;
-  const inCurrentBatch = inBatch(school.id);
+  const { school } = data;
   $.placeholder.hidden = true;
   $["school-panel"].hidden = false;
-  $["resume-batch"].hidden = inCurrentBatch || !nextSchool();
-  $["finish-later"].hidden = decided === "deferred" || readyFollowUp;
+  $["finish-later"].hidden = data.deferred;
   if (changed) {
     $["school-name"].textContent = school.name;
     $.category.textContent = school.category === "college" ? "College" : "High school";
@@ -314,28 +477,19 @@ function renderSchool(data, changed) {
     $["copy-status"].textContent = "";
     $.copy.textContent = "Copy";
     $["record-details"].open = false;
-    $["school-details"].replaceChildren(...Object.entries(school).filter(([, value]) => value !== null && value !== "")
+    $["school-details"].replaceChildren(...Object.entries(school).filter(([key, value]) => key !== "logo_url" && !key.endsWith("_logo_url") && value !== null && value !== "")
       .flatMap(([key, value]) => [element("dt", "", fieldLabels[key] ?? key.replaceAll("_", " ")),
         element("dd", "", key === "is_active" ? (value ? "Yes" : "No") : String(value))]));
     updateSearch();
   }
   const link = website(data.website ?? school.website);
   $.website.hidden = !link;
-  $["no-website"].hidden = Boolean(link);
   if (link) {
     $.website.href = link.href;
-    $.website.textContent = `Open website · ${link.hostname.replace(/^www\./, "")} ↗`;
-  } else $["no-website"].textContent = school.website ? "Website address unavailable" : "No website on record";
-  $.decision.hidden = !decided;
-  $["decision-text"].textContent = readyFollowUp ? "Ready to publish" :
-    { logo: "Logo selected", "no-logo": "Marked as no logo", deferred: "Waiting for image" }[decided] ?? "";
-  $.clear.hidden = !inCurrentBatch && !readyFollowUp;
-  $.clear.textContent = readyFollowUp ? "Remove selected image" : "Clear decision";
-  $["selected-image"].hidden = decided !== "logo";
-  if (decided === "logo" && (changed || !($["selected-image"].getAttribute("src")?.includes(encodeURIComponent(school.id))))) {
-    delete $["selected-image"].dataset.autoBackground;
-    $["selected-image"].src = apiPath("selected", { school: school.id, v: Date.now() });
+    $.website.textContent = "School website ↗";
+    $.website.title = link.hostname;
   }
+  renderLogoControls(data);
   const collecting = data.status === "crawling" || data.status === "waiting";
   const found = data.assets.length.toLocaleString();
   const status = collecting ? [
@@ -346,7 +500,8 @@ function renderSchool(data, changed) {
   if ($["asset-status"].textContent !== status) $["asset-status"].textContent = status;
   const notes = data.notes.join(" ");
   if ($["asset-notes"].textContent !== notes) $["asset-notes"].textContent = notes;
-  $["asset-notes"].hidden = !notes;
+  $["asset-notes-section"].hidden = !notes;
+  if (changed) $["asset-notes-section"].open = false;
   appendAssets(data.assets);
   maybeOpenResearch();
 }
@@ -379,32 +534,91 @@ function assetCard(asset, school) {
   });
   image.src = apiPath("preview", { school, asset: asset.id });
   pick.append(image);
-  pick.addEventListener("click", () => void mutate("select", { asset: asset.id }, true));
-  const caption = element("div", "asset-caption");
-  const text = element("span", "asset-label", asset.source);
-  const inspect = element("button", "", "Preview");
-  inspect.setAttribute("aria-label", `Preview image: ${label}`);
-  inspect.addEventListener("click", () => {
-    previewSelection = { asset: asset.id };
-    preparePreview({ image: apiPath("preview", { school, asset: asset.id, full: "1" }), description: label,
+  pick.addEventListener("click", () => {
+    if (busy || $["preview-dialog"].open) return;
+    const selection = { school, asset: asset.id, kind: activeKind };
+    openImagePreview(selection, { image: apiPath("preview", { school, asset: asset.id, full: "1" }), description: label,
       source: website(asset.url ?? asset.page), background: pick.dataset.autoBackground });
-    $["preview-dialog"].showModal();
+    void loadImagePalette(selection, { school, asset: asset.id });
   });
-  caption.append(text, inspect);
-  card.append(pick, caption);
+  card.append(pick);
   return card;
 }
 
 function preparePreview({ image, description, source, background = "light", confirm = false }) {
   $["preview-title"].textContent = confirm ? "Confirm logo" : "Image preview";
   $["close-preview"].textContent = confirm ? "Cancel" : "Close";
-  $["confirm-keys"].hidden = !confirm;
   $["dialog-image"].classList.toggle("confirmation-preview", confirm);
   $["dialog-image"].dataset.autoBackground = background;
   $["large-image"].src = image;
   $["large-metadata"].textContent = description;
   $.original.hidden = !source;
   if (source) $.original.href = source.href;
+  renderPreviewChoices();
+  renderImagePalette();
+  setPicker();
+}
+
+function openImagePreview(selection, presentation) {
+  previewSelection = selection;
+  preparePreview(presentation);
+  $["preview-dialog"].showModal();
+  $["choose-preview"].focus();
+}
+
+async function loadImagePalette(selection, params) {
+  try {
+    selection.suggestion = await api("image-palette", params);
+  } catch {
+    selection.suggestion = { primary: null, secondary: null };
+  }
+  if (previewSelection === selection && selection.edit?.mode !== "manual") renderImagePalette();
+}
+
+function setPicker(color) {
+  pickingColor = color;
+  $["dialog-image"].toggleAttribute("data-picking", Boolean(color));
+  for (const field of colors) $[`pick-${field}`].setAttribute("aria-pressed", String(field === color));
+  $["picker-status"].textContent = color ? `Click a pixel in the logo for the ${color} color. Esc cancels.` :
+    "Click a swatch to pick a pixel from the logo.";
+}
+
+function sampleColor(event) {
+  if (!pickingColor || !previewSelection || !pickerPixels) return;
+  const image = $["large-image"];
+  if (!image.naturalWidth || !image.naturalHeight) return;
+  const rect = image.getBoundingClientRect();
+  const scale = Math.min(rect.width / image.naturalWidth, rect.height / image.naturalHeight);
+  const x = Math.floor((event.clientX - rect.left - (rect.width - image.naturalWidth * scale) / 2) / scale);
+  const y = Math.floor((event.clientY - rect.top - (rect.height - image.naturalHeight * scale) / 2) / scale);
+  if (x < 0 || y < 0 || x >= image.naturalWidth || y >= image.naturalHeight) {
+    $["picker-status"].textContent = "Pick a pixel inside the logo.";
+    return;
+  }
+  pickerPixels.clearRect(0, 0, 1, 1);
+  pickerPixels.drawImage(image, x, y, 1, 1, 0, 0, 1, 1);
+  const [r, g, b, a] = pickerPixels.getImageData(0, 0, 1, 1).data;
+  if (a < 144) {
+    $["picker-status"].textContent = "That pixel is transparent. Pick a solid pixel in the logo.";
+    return;
+  }
+  $[`${pickingColor}-hex`].value = `#${[r, g, b].map((channel) => channel.toString(16).padStart(2, "0")).join("")}`;
+  readColorEdits();
+  setPicker();
+  $["choose-preview"].focus();
+}
+
+function readColorEdits() {
+  if (!previewSelection) return;
+  const edit = { mode: "manual" };
+  for (const color of colors) {
+    edit[color] = $[`${color}-hex`].value;
+    setSwatch($[`pick-${color}`], normalizeHex(edit[color]));
+  }
+  previewSelection.edit = edit;
+  $["use-palette"].setAttribute("aria-pressed", "false");
+  $["image-palette-state"].textContent = "Edited";
+  renderPreviewChoices();
 }
 
 function discardPreview(selection) {
@@ -419,10 +633,11 @@ async function previewUpload(body, source) {
   syncControls();
   const hint = $["upload-hint"].textContent;
   $["upload-hint"].textContent = "Preparing image preview…";
+  $["upload-button"].textContent = "Preparing preview…";
   try {
     const referer = source ? source.origin + source.pathname : undefined;
-    const { staged } = await api("stage", referer ? { ...scope, referer } : scope, postOptions(body));
-    previewSelection = { ...scope, staged };
+    const { staged, suggestion } = await api("stage", referer ? { ...scope, referer } : scope, postOptions(body));
+    previewSelection = { ...scope, staged, kind: activeKind, suggestion };
     const school = schoolData?.school;
     const description = school ? [school.name, locationOf(school)].filter(Boolean).join(" · ") : "";
     preparePreview({ image: apiPath("staged", previewSelection), description, source, confirm: true });
@@ -435,12 +650,14 @@ async function previewUpload(body, source) {
   } finally {
     busy = false;
     $["upload-hint"].textContent = hint;
+    $["upload-button"].textContent = "Upload image";
     syncControls();
   }
   if ($["preview-dialog"].open) $["choose-preview"].focus();
 }
 
 async function openSchool(id, focus = false) {
+  const version = mutationVersion;
   const changed = schoolId !== id || !schoolData;
   if (schoolId !== id) researchSchool = undefined;
   schoolId = id;
@@ -458,8 +675,9 @@ async function openSchool(id, focus = false) {
   if (!id) return;
   try {
     const data = await api("school", { school: id });
-    if (schoolId !== id || !inReview(id)) return;
+    if (schoolId !== id || mutationVersion !== version || !inReview(id)) return;
     schoolData = data;
+    if (changed) activeKind = data.slots.find((slot) => slot.status === "open")?.kind ?? logoKinds[0];
     renderSchool(data, changed);
     syncControls();
     if (focus) {
@@ -495,14 +713,25 @@ async function mutate(action, params = {}, advance = false) {
   error("");
   syncControls();
   const current = schoolId;
-  const wasInBatch = inBatch(current);
+  const batch = state.batch?.id;
   try {
-    state = await api(action, { school: schoolId ?? "", batch: state.batch?.id ?? "", ...params }, postOptions());
-    if (action === "select") $["selected-image"].removeAttribute("src");
+    state = await api(action, { school: current ?? "", batch: batch ?? "", ...params }, postOptions());
     renderState();
-    if (action === "publish" || (current && !inReview(current))) await openSchool(nextSchool(), true);
-    else if (advance && wasInBatch) await openSchool(nextSchool(current), true);
-    else await openSchool(current);
+    if (action === "finish-school" || action === "finish-later") await openSchool(nextSchool(current), true);
+    else if (action === "publish" || (current && !inReview(current))) await openSchool(nextSchool(), true);
+    else {
+      await openSchool(current);
+      if (advance && schoolData) {
+        const index = logoKinds.indexOf(params.kind ?? activeKind);
+        const order = [...logoKinds.slice(index + 1), ...logoKinds.slice(0, index + 1)];
+        const open = order.find((kind) => schoolData.slots.some((slot) => slot.kind === kind && slot.status === "open"));
+        if (!open && schoolData.decided === "logo") await openSchool(nextSchool(current), true);
+        else {
+          if (open) activeKind = open;
+          renderLogoControls(schoolData);
+        }
+      }
+    }
     return true;
   } catch (reason) {
     error(reason.message);
@@ -511,7 +740,16 @@ async function mutate(action, params = {}, advance = false) {
     busy = false;
     syncControls();
     maybeOpenResearch();
+    if (advance && current === schoolId && !$["next-school"].disabled) $["next-school"].focus({ preventScroll: true });
   }
+}
+
+function advanceSchool() {
+  if (busy || !schoolData || $["next-school"].disabled) return;
+  if (schoolData.decided === "logo" || schoolData.decided === "no-logo") {
+    return openSchool(nextSchool(schoolId), true);
+  }
+  return mutate("finish-school");
 }
 
 function imagePayload(transfer) {
@@ -534,15 +772,49 @@ $.copy.addEventListener("click", async () => {
     $.search.select();
   }
 });
-$["no-logo"].addEventListener("click", () => void mutate("no-logo", {}, true));
-$["finish-later"].addEventListener("click", () => void mutate("finish-later", {}, true));
-$["resume-batch"].addEventListener("click", () => void openSchool(nextSchool(), true));
-$.clear.addEventListener("click", () => void mutate("clear"));
+$["next-school"].addEventListener("click", () => void advanceSchool());
+$["use-existing"].addEventListener("click", () => void mutate("use-existing", { kind: activeKind }, true));
+$["inspect-existing"].addEventListener("click", () => void showSavedLogo("existing"));
+$["retire-existing"].addEventListener("click", () => void mutate("retire-legacy", {}, true));
+$["restore-existing"].addEventListener("click", () => void mutate("retire-legacy", { restore: "1" }));
+$["reset-palette"].addEventListener("click", () => void mutate("palette"));
+$["finish-later"].addEventListener("click", () => void mutate("finish-later"));
+$.clear.addEventListener("click", () => {
+  if (!previewSelection?.clearable || previewSelection.school !== schoolId || busy) return;
+  const { kind } = previewSelection;
+  $["preview-dialog"].close();
+  void mutate("clear", { kind });
+});
 $.publish.addEventListener("click", () => void mutate("publish"));
 $["publish-ready"].addEventListener("click", () => void mutate("publish-ready"));
 $.retry.addEventListener("click", () => void mutate("retry"));
 $["large-image"].addEventListener("load", () => chooseBackground($["large-image"], $["dialog-image"]));
-$["selected-image"].addEventListener("load", () => chooseBackground($["selected-image"], $["selected-image"]));
+$["existing-image"].addEventListener("load", () => chooseBackground($["existing-image"], $["existing-image"]));
+$["use-palette"].addEventListener("click", () => {
+  if (!previewSelection || busy) return;
+  previewSelection.edit = previewSelection.edit?.mode === "source" ? undefined : { mode: "source" };
+  renderImagePalette();
+  renderPreviewChoices();
+  $["choose-preview"].focus();
+});
+for (const color of colors) {
+  $[`pick-${color}`].addEventListener("click", () => setPicker(pickingColor === color ? undefined : color));
+  $[`${color}-hex`].addEventListener("input", readColorEdits);
+  $[`${color}-hex`].addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      $["choose-preview"].focus();
+    }
+  });
+}
+$["dialog-image"].addEventListener("click", sampleColor);
+$["preview-dialog"].addEventListener("cancel", (event) => {
+  if (pickingColor) {
+    event.preventDefault();
+    setPicker();
+    $["choose-preview"].focus();
+  }
+});
 $["close-preview"].addEventListener("click", () => $["preview-dialog"].close());
 $["preview-dialog"].addEventListener("close", () => {
   discardPreview(previewSelection);
@@ -552,14 +824,48 @@ $["preview-dialog"].addEventListener("close", () => {
 $["choose-preview"].addEventListener("click", async () => {
   const selection = previewSelection;
   if (!selection || busy) return;
+  const { kind, asset, staged, existing, saved, edit } = selection;
+  const params = { kind, ...(asset ? { asset } : staged ? { staged } : {}) };
+  if (edit) {
+    params.palette = edit.mode;
+    if (edit.mode === "manual") {
+      for (const color of colors) {
+        const hex = normalizeHex(edit[color]);
+        if (hex === null) {
+          $["picker-status"].textContent = "Enter a six-digit hex color like #163b71, or leave it blank.";
+          $[`${color}-hex`].focus();
+          return;
+        }
+        params[color] = hex;
+      }
+    }
+  }
   previewSelection = undefined;
   $["preview-dialog"].close();
-  if (selection.staged && selection.school !== schoolId) {
+  if (selection.school !== schoolId) {
     discardPreview(selection);
     error("The school changed while the preview was open. Paste or upload the image again.");
     return;
   }
-  if (!await mutate("select", selection, true)) discardPreview(selection);
+  if (saved && !edit) return;
+  if (!await mutate(saved ? "palette" : existing ? "use-existing" : "select", params, true)) discardPreview(selection);
+});
+
+document.addEventListener("keydown", (event) => {
+  if (!schoolData || busy || event.repeat || event.ctrlKey || event.metaKey || event.altKey ||
+      event.target.closest("input, textarea, select, [contenteditable]")) return;
+  const kind = /^[123]$/.test(event.key) ? logoKinds[Number(event.key) - 1] : undefined;
+  if (kind) {
+    event.preventDefault();
+    activateSlot(kind);
+  } else if (event.key === "Enter" && !$["preview-dialog"].open && !$["next-school"].disabled &&
+      (!event.target.closest("button, a, summary") || event.target === $["next-school"])) {
+    event.preventDefault();
+    void advanceSchool();
+  } else if (event.key.toLowerCase() === "e" && !$["preview-dialog"].open && schoolData.existing) {
+    event.preventDefault();
+    $["use-existing"].click();
+  }
 });
 $["upload-button"].addEventListener("click", () => $.upload.click());
 $.upload.addEventListener("change", () => {
@@ -593,6 +899,7 @@ $["drop-zone"].addEventListener("drop", (event) => {
   else error("Drop an image file or a direct image address.");
 });
 
+createLogoControls();
 appearance("theme", [$.theme]);
 appearance("imageBackground", [$["image-background"], $["dialog-background"]]);
 try { autoResearch = localStorage.getItem(researchPreference) !== "off"; } catch { /* The default still applies. */ }
@@ -628,6 +935,7 @@ window.addEventListener("message", (event) => {
     changingLayout = false;
     document.body.classList.remove("split-layout");
     $["research-controls"].hidden = true;
+    $["research-image-hint"].hidden = true;
     $["split-review"].hidden = true;
     error(message.message);
   } else if (message.type === "error" && typeof message.message === "string") {

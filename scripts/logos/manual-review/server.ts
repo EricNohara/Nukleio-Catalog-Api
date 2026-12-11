@@ -2,8 +2,9 @@ import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { loadSchools } from "./catalog.js";
+import { loadSchools, logoKind } from "./catalog.js";
 import { message } from "./discovery.js";
+import { isColor } from "./palette.js";
 import { IMAGE_LIMIT, Review, ReviewError } from "./review.js";
 
 const HOST = "127.0.0.1";
@@ -41,6 +42,16 @@ async function body(request: IncomingMessage, max: number): Promise<Buffer> {
   return Buffer.concat(chunks, size);
 }
 
+function paletteEdit(params: URLSearchParams) {
+  const mode = params.get("palette");
+  if (mode === null) return undefined;
+  if (mode === "source") return { mode } as const;
+  const colors = { primary: params.get("primary")?.trim().toLowerCase() || null,
+    secondary: params.get("secondary")?.trim().toLowerCase() || null };
+  if (mode !== "manual" || !isColor(colors.primary) || !isColor(colors.secondary)) throw new ReviewError(422, "Use six-digit hex colors like #163b71, or leave a color blank.");
+  return { mode, ...colors } as const;
+}
+
 export function createReviewServer(review: Review) {
   const server = createServer(async (request, response) => {
     const address = server.address();
@@ -67,28 +78,51 @@ export function createReviewServer(review: Review) {
           const asset = url.searchParams.get("asset") ?? "";
           return output(response, 200, "image/webp", await review.image(school, asset, url.searchParams.has("full")));
         }
-        if (url.pathname === "/api/selected") return output(response, 200, "image/webp", review.selected(school));
+        if (url.pathname === "/api/logo") {
+          const value = url.searchParams.get("kind") ?? "";
+          const kind = value === "existing" ? value : logoKind(value);
+          if (!kind) throw new ReviewError(422, "Choose a logo type.");
+          return output(response, 200, "image/webp", await review.savedLogo(school, kind));
+        }
+        if (url.pathname === "/api/image-palette") {
+          const asset = url.searchParams.get("asset");
+          const value = url.searchParams.get("kind") ?? "";
+          const kind = value === "existing" ? value : logoKind(value);
+          if (!asset && !kind) throw new ReviewError(422, "Choose an image to preview its colors.");
+          return json(response, await review.imagePalette(school, asset ? { asset } : { kind: kind! }));
+        }
         if (url.pathname === "/api/staged") return output(response, 200, "image/webp", review.stagedImage(school, batch, staged));
       } else if (request.method === "POST") {
         if (request.headers.origin !== origin || request.headers["x-logo-review"] !== "1") {
           throw new ReviewError(403, "Use the review app to make changes.");
         }
+        const rawKind = url.searchParams.get("kind") ?? "";
+        const kind = logoKind(rawKind);
+        const requireKind = () => {
+          if (!kind) throw new ReviewError(422, "Choose a logo type.");
+          return kind;
+        };
         if (url.pathname === "/api/select") {
           const asset = url.searchParams.get("asset");
-          if (asset) await review.select(school, batch, { asset });
-          else if (staged) await review.select(school, batch, { staged });
+          const edit = paletteEdit(url.searchParams);
+          if (asset) await review.select(school, batch, requireKind(), { asset }, edit);
+          else if (staged) await review.select(school, batch, requireKind(), { staged }, edit);
           else throw new ReviewError(422, "Choose a website image or preview your upload first.");
         } else if (url.pathname === "/api/stage") {
           const input = request.headers["content-type"]?.startsWith("text/plain")
             ? { url: (await body(request, 17 * 1024 * 1024)).toString().trim(), referer: url.searchParams.get("referer") ?? undefined }
             : { upload: await body(request, IMAGE_LIMIT) };
-          return json(response, { staged: await review.stageImage(school, batch, input) });
+          const token = await review.stageImage(school, batch, input);
+          return json(response, { staged: token, suggestion: review.stagedPalette(school, batch, token) });
         } else if (url.pathname === "/api/discard-staged") {
           review.discardStaged(school, batch, staged);
           return json(response, null);
-        } else if (url.pathname === "/api/no-logo") review.setNoLogo(school, batch);
+        } else if (url.pathname === "/api/use-existing") await review.useExisting(school, batch, requireKind(), paletteEdit(url.searchParams));
+        else if (url.pathname === "/api/retire-legacy") review.setRetiredLegacy(school, batch, !url.searchParams.has("restore"));
+        else if (url.pathname === "/api/palette") await review.editPalette(school, batch, kind, paletteEdit(url.searchParams));
+        else if (url.pathname === "/api/finish-school") review.finishSchool(school, batch);
         else if (url.pathname === "/api/finish-later") review.finishLater(school, batch);
-        else if (url.pathname === "/api/clear") review.clear(school, batch);
+        else if (url.pathname === "/api/clear") review.clear(school, batch, requireKind());
         else if (url.pathname === "/api/publish") review.submit(batch);
         else if (url.pathname === "/api/publish-ready") review.submitReady();
         else if (url.pathname === "/api/retry") review.retry();
