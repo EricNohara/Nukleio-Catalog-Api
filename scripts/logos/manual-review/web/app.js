@@ -858,13 +858,16 @@ document.addEventListener("keydown", (event) => {
   if (kind) {
     event.preventDefault();
     activateSlot(kind);
-  } else if (event.key === "Enter" && !$["preview-dialog"].open && !$["next-school"].disabled &&
-      (!event.target.closest("button, a, summary") || event.target === $["next-school"])) {
-    event.preventDefault();
-    void advanceSchool();
-  } else if (event.key.toLowerCase() === "e" && !$["preview-dialog"].open && schoolData.existing) {
+    return;
+  }
+  if (event.key !== "Enter" || $["preview-dialog"].open) return;
+  const control = event.target.closest("button, a, summary");
+  if (schoolData.existing && (!control || control.matches('.slot-pick[aria-pressed="true"]'))) {
     event.preventDefault();
     $["use-existing"].click();
+  } else if (!$["next-school"].disabled && (!control || control === $["next-school"])) {
+    event.preventDefault();
+    void advanceSchool();
   }
 });
 $["upload-button"].addEventListener("click", () => $.upload.click());
