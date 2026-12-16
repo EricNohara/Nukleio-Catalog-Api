@@ -53,6 +53,37 @@ test("ranks image references, groups responsive variants, and finds branding pag
   assert.equal(newInventory(school(2, "https://www.instagram.com/school")).status, "manual");
 });
 
+test("rebuilds untouched batches by enrollment while keeping existing review work", async () => {
+  const storage = await mkdtemp(path.join(tmpdir(), "nukleio-logo-enrollment-"));
+  const records = Array.from({ length: 25 }, (_, index) => ({
+    ...school(index), enrollment_count: index === 1 ? null : index * 100,
+    ...(index === 24 ? { logo_reviewed_at: "checked", palette_reviewed_at: "checked" } : {}),
+  }));
+  const key = (index: number) => JSON.stringify(["CCD", records[index].source_id]);
+  await writeFile(path.join(storage, "review.json"), JSON.stringify({
+    version: 3, legacy: {}, drafts: { [key(0)]: { slots: {}, finished: true }, [key(22)]: { slots: {}, deferred: true } },
+    batch: { id: "old-batch", schools: [key(0), key(1), key(2)], existing: false },
+    next: { id: "old-next", schools: [key(3), key(4)], existing: false },
+  }));
+  const review = new Review(records, storage, async (_school, logos) => publishedFixture(logos));
+  try {
+    review.start();
+    const batch = review.summary().batch!;
+    const ranks = [23, ...Array.from({ length: 18 }, (_, index) => 21 - index)];
+    assert.equal(batch.id, "old-batch");
+    assert.deepEqual(batch.schools.map(({ id }) => id), [records[0].id, ...ranks.map((index) => records[index].id)]);
+    assert.equal(batch.schools[0].decision, "no-logo");
+    assert.deepEqual(review.summary().followUps.map(({ id }) => id), [records[22].id]);
+    for (const { id } of batch.schools.slice(1)) review.finishSchool(id, batch.id);
+    review.submit(batch.id);
+    assert.deepEqual(review.summary().batch?.schools.map(({ id }) => id), [records[3].id, records[2].id, records[1].id]);
+    await until(() => review.summary().published === 20);
+  } finally {
+    await review.close();
+    await rm(storage, { recursive: true, force: true });
+  }
+});
+
 test("prepares the next batch while bounded fallback scans are still running", async () => {
   const storage = await mkdtemp(path.join(tmpdir(), "nukleio-logo-prefetch-"));
   const schools = Array.from({ length: 40 }, (_, index) => school(index, `https://school-${index}.example/`));
@@ -307,6 +338,51 @@ test("unfinished edits survive restart and finished logos publish with the next 
     assert.deepEqual(published, [selected.source_id, first.source_id, second.source_id]);
     assert.deepEqual(review.summary().followUps, []);
     assert.throws(() => review.submitReady(), /no finished follow-up schools/);
+  } finally {
+    await review.close();
+    await rm(storage, { recursive: true, force: true });
+  }
+});
+
+test("ChatGPT edits keep a school open across batches and save only to the pending slot", async () => {
+  const storage = await mkdtemp(path.join(tmpdir(), "nukleio-logo-chat-edit-"));
+  const source = await sharp({ create: { width: 24, height: 24, channels: 4, background: "#235484" } }).png().toBuffer();
+  const result = await sharp({ create: { width: 18, height: 18, channels: 4, background: "#b55025" } }).png().toBuffer();
+  const records = [school(0), school(1)];
+  const jobs: LogoReview[] = [];
+  const publish: typeof publishSchoolLogos = async (_school, logos) => {
+    jobs.push(logos);
+    return publishedFixture(logos);
+  };
+  let review = new Review(records, storage, publish);
+  try {
+    review.start();
+    const batch = review.summary().batch!;
+    review.startChatEdit(records[0].id, batch.id, "symbol");
+    review.startChatEdit(records[0].id, batch.id, "seal");
+    await saveUpload(review, records[0].id, batch.id, source);
+    assert.equal(review.detail(records[0].id).decided, "deferred");
+    assert.equal(review.detail(records[0].id).slots[0].status, "saved");
+    review.finishSchool(records[1].id, batch.id);
+    review.submit(batch.id);
+    await until(() => review.summary().published === 1);
+    await review.close();
+    review = new Review(records, storage, publish);
+    review.start();
+    const [seal, symbol] = review.summary().pendingEdits;
+    assert.equal(symbol.kind, "symbol");
+    assert.equal(review.summary().batch, undefined);
+    const token = await review.stageImage(records[0].id, "", { upload: result });
+    await assert.rejects(review.select(records[0].id, "", "seal", { staged: token }, undefined, symbol.id), /no longer pending/);
+    review.cancelChatEdit(records[0].id, "", "seal", seal.id);
+    assert.throws(() => review.submitReady(), /no finished follow-up/);
+    await review.select(records[0].id, "", "symbol", { staged: token }, undefined, symbol.id);
+    assert.deepEqual(review.summary().pendingEdits, []);
+    assert.equal(review.detail(records[0].id).readyFollowUp, true);
+    review.submitReady();
+    await until(() => review.summary().published === 2);
+    assert.ok(jobs[1].slots.lettermark && jobs[1].slots.symbol);
+    assert.equal(jobs[1].slots.seal, null);
   } finally {
     await review.close();
     await rm(storage, { recursive: true, force: true });

@@ -116,14 +116,15 @@ function researchRequest(message) {
   if (typeof school !== "string" || !school || school.length > 200 || typeof query !== "string" || !query.trim() || query.length > 1500) {
     throw new Error("The school or search query is unavailable.");
   }
-  return { school, query, website: siteUrl(website) };
+  return { school, query, website: siteUrl(website), focusSearch: message.focusSearch === true };
 }
 
-async function openResearch({ school, query, website }, review, state) {
+async function openResearch({ school, query, website, focusSearch }, review, state) {
   const tabs = state.reviews[review.id] ??= {};
   const { layout } = tabs;
   const panes = layout?.panes;
   const owner = { review: review.id, school, query };
+  const siteToKeep = focusSearch && tabs.owner?.school === school ? await getTab(tabs.website) : null;
   if (tabs.owner && !sameResearch(tabs.owner, owner)) await disableImageGestures(state, tabs.owner);
   const searchUrl = `https://www.google.com/search?${new URLSearchParams({ tbm: "isch", q: query })}`;
   const search = await researchTab(tabs.search, searchUrl, review, website ? panes?.search : panes?.right, layout?.searchWindow);
@@ -135,7 +136,7 @@ async function openResearch({ school, query, website }, review, state) {
   await saveSession(state);
 
   if (website) {
-    const site = await researchTab(tabs.website, website, review, panes?.website, layout?.websiteWindow);
+    const site = siteToKeep ?? await researchTab(tabs.website, website, review, panes?.website, layout?.websiteWindow);
     tabs.website = site.id;
     if (layout) layout.websiteWindow = site.windowId;
     state.images[site.id] = owner;
@@ -146,7 +147,11 @@ async function openResearch({ school, query, website }, review, state) {
     if (layout) delete layout.websiteWindow;
   }
   await saveSession(state);
-  await Promise.all([enableImageGesture(state, search.id, searchUrl), website && enableImageGesture(state, tabs.website, website)]);
+  await Promise.all([enableImageGesture(state, search.id, searchUrl), website && enableImageGesture(state, tabs.website, siteToKeep?.url ?? website)]);
+  if (focusSearch) {
+    await chrome.tabs.update(search.id, { active: true });
+    await chrome.windows.update(search.windowId, { focused: true });
+  }
 }
 
 async function startSplit(request, area, review, state) {
@@ -175,6 +180,32 @@ async function restoreTab(tab, windowId, index) {
     await chrome.windows.create({ tabId: tab.id, type: "normal", state: "minimized", focused: false });
   }
   await chrome.tabs.move(tab.id, { windowId, index });
+}
+
+const logoChatTypes = new Set(["letterbox", "seal", "symbol"]);
+
+async function openChatGpt(address, chatType, review, state) {
+  const url = new URL(address);
+  if (url.origin !== "https://chatgpt.com" || url.username || url.password || /^\/share(?:\/|$)/.test(url.pathname)) {
+    throw new Error("Use the private Project address from chatgpt.com.");
+  }
+  const layout = state.reviews[review.id]?.layout;
+  let tab;
+  if (!layout) {
+    tab = await chrome.tabs.create({ url: url.href, windowId: review.windowId });
+  } else {
+    const window = layout.chatWindow === undefined ? null : await chrome.windows.get(layout.chatWindow).catch(() => null);
+    if (window?.type === "normal") {
+      tab = await chrome.tabs.create({ url: url.href, windowId: window.id });
+      await chrome.windows.update(window.id, { focused: true, ...(window.state === "minimized" ? { state: "normal" } : {}) });
+    } else {
+      const opened = await chrome.windows.create({ url: url.href, ...layout.panes.right, type: "normal", focused: true });
+      layout.chatWindow = opened.id;
+      tab = opened.tabs?.[0];
+    }
+  }
+  if (tab?.id !== undefined && logoChatTypes.has(chatType)) (state.chatPastes ??= {})[tab.id] = chatType;
+  await saveSession(state);
 }
 
 async function stopSplit(review, state) {
@@ -219,9 +250,11 @@ async function sendImage(info, tab, state) {
   const owner = linked ?? (local.length === 1 ? local[0].owner : undefined);
   if (!owner) return;
   const page = siteUrl(info.pageUrl);
+  let googleSearch = false;
   if (page) {
     const address = new URL(page);
-    const search = address.hostname === "www.google.com" && address.pathname === "/search" && address.searchParams.get("q");
+    googleSearch = address.hostname === "www.google.com" && address.pathname === "/search";
+    const search = googleSearch && address.searchParams.get("q");
     if (search && search !== owner.query) {
       await sendToReview(owner, { type: "error", message: "This search belongs to a different review. Open the research tabs for the school again." });
       return;
@@ -229,7 +262,9 @@ async function sendImage(info, tab, state) {
   }
   const image = info.srcUrl;
   if (typeof image !== "string" || image.length > 17 * 1024 * 1024 || (!siteUrl(image) && !/^data:image\//i.test(image))) {
-    await sendToReview(owner, { type: "error", message: "Open the original image and try again, or paste the image into the review app." });
+    const message = googleSearch && image === null ? "Google did not expose a full-size image for this result. Try the larger preview or the source page." :
+      "Open the original image and try again, or paste the image into the review app.";
+    await sendToReview(owner, { type: "error", message });
     return;
   }
   await sendToReview(owner, { type: "image", school: owner.school, image, page, linked: Boolean(linked) });
@@ -243,6 +278,11 @@ chrome.runtime.onInstalled.addListener(() => {
 
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   const type = message?.type;
+  if (type === "chat-paste-type" && sender.frameId === 0 && sender.tab?.id !== undefined &&
+      sender.url?.startsWith("https://chatgpt.com/")) {
+    ordered(async () => (await readSession()).chatPastes?.[sender.tab.id] ?? null).then(respond, () => respond(null));
+    return true;
+  }
   if (type === "research-image" && sender.frameId === 0 && sender.tab?.id !== undefined && siteUrl(sender.url)) {
     void ordered(async () => {
       const state = await readSession();
@@ -251,14 +291,18 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     }).catch(console.error);
     return;
   }
-  if (!["connect", "open-research", "start-split", "stop-split"].includes(type) || sender.frameId !== 0 ||
+  if (!["connect", "open-research", "start-split", "stop-split", "open-chatgpt"].includes(type) || sender.frameId !== 0 ||
     !sender.url?.startsWith(`${REVIEW_ORIGIN}/`) || sender.tab?.id === undefined) return;
   ordered(async () => {
     const state = await readSession();
     const review = await chrome.tabs.get(sender.tab.id);
     const split = () => Boolean(state.reviews[review.id]?.layout);
-    if (type === "connect") return { type: "connected", split: split(), imageGesture: true };
+    if (type === "connect") return { type: "connected", split: split(), imageGesture: true, chatWindow: true, chatType: true };
     try {
+      if (type === "open-chatgpt") {
+        await openChatGpt(message.url, message.chatType, review, state);
+        return null;
+      }
       if (type === "open-research") {
         await openResearch(researchRequest(message), review, state);
         return null;
@@ -267,6 +311,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       else await stopSplit(review, state);
       return { type: "layout", split: split() };
     } catch (error) {
+      if (type === "open-chatgpt") return { type: "error", message: "Use Open ChatGPT under Pending edits to open the Project." };
       if (type === "open-research") return { type: "error", message: `Could not open research tabs. ${error.message}` };
       return { type: "layout", split: split(), message: `Could not ${type === "start-split" ? "split the review windows" : "restore the layout"}. ${error.message}` };
     }
@@ -299,6 +344,8 @@ chrome.webNavigation.onCreatedNavigationTarget.addListener(({ tabId, sourceTabId
 chrome.tabs.onRemoved.addListener((id) => {
   void ordered(async () => {
     const state = await readSession();
+    const hadChatPaste = Boolean(state.chatPastes?.[id]);
+    if (hadChatPaste) delete state.chatPastes[id];
     if (state.reviews[id]) {
       await disableImageGestures(state, state.reviews[id].owner);
       delete state.reviews[id];
@@ -307,7 +354,7 @@ chrome.tabs.onRemoved.addListener((id) => {
       }
     } else if (state.images[id]) {
       delete state.images[id];
-    } else {
+    } else if (!hadChatPaste) {
       return;
     }
     await saveSession(state);

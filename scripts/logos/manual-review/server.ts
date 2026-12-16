@@ -106,7 +106,7 @@ export function createReviewServer(review: Review) {
           const asset = url.searchParams.get("asset");
           const edit = paletteEdit(url.searchParams);
           if (asset) await review.select(school, batch, requireKind(), { asset }, edit);
-          else if (staged) await review.select(school, batch, requireKind(), { staged }, edit);
+          else if (staged) await review.select(school, batch, requireKind(), { staged }, edit, url.searchParams.get("chatEdit") ?? undefined);
           else throw new ReviewError(422, "Choose a website image or preview your upload first.");
         } else if (url.pathname === "/api/stage") {
           const input = request.headers["content-type"]?.startsWith("text/plain")
@@ -120,6 +120,8 @@ export function createReviewServer(review: Review) {
         } else if (url.pathname === "/api/use-existing") await review.useExisting(school, batch, requireKind(), paletteEdit(url.searchParams));
         else if (url.pathname === "/api/retire-legacy") review.setRetiredLegacy(school, batch, !url.searchParams.has("restore"));
         else if (url.pathname === "/api/palette") await review.editPalette(school, batch, kind, paletteEdit(url.searchParams));
+        else if (url.pathname === "/api/start-chat-edit") review.startChatEdit(school, batch, requireKind());
+        else if (url.pathname === "/api/cancel-chat-edit") review.cancelChatEdit(school, batch, requireKind(), url.searchParams.get("chatEdit") ?? "");
         else if (url.pathname === "/api/finish-school") review.finishSchool(school, batch);
         else if (url.pathname === "/api/finish-later") review.finishLater(school, batch);
         else if (url.pathname === "/api/clear") review.clear(school, batch, requireKind());

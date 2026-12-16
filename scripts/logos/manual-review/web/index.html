@@ -22,6 +22,7 @@
           <option value="dark">Dark</option>
         </select>
       </label>
+      <button id="chat-settings" class="secondary">ChatGPT Project</button>
       <button id="split-review" hidden disabled>Split review</button>
       <button id="publish" class="primary" disabled>Publish batch</button>
     </div>
@@ -47,6 +48,11 @@
           </details>
           <button id="retry">Retry publishing</button>
         </section>
+      </section>
+      <section id="chat-edits-section" class="follow-up" aria-labelledby="chat-edits-heading" hidden>
+        <h2 id="chat-edits-heading">Pending edits</h2>
+        <div id="chat-edits" class="queue"></div>
+        <a id="chat-project-link" href="https://chatgpt.com/" target="_blank" rel="noopener noreferrer">Open ChatGPT ↗</a>
       </section>
       <section id="waiting-section" class="follow-up" aria-labelledby="waiting-heading" hidden>
         <h2 id="waiting-heading">Waiting for image</h2>
@@ -95,10 +101,11 @@
         </section>
         <div class="context">
           <div class="quick-tools">
-            <a id="website" target="_blank" rel="noopener noreferrer"></a>
-            <a id="image-search" target="_blank" rel="noopener noreferrer">Google Images ↗</a>
-            <div id="drop-zone" class="drop-zone" aria-label="Drop an image on Upload image">
-              <button id="upload-button" title="Upload an image, or paste or drop it here">Upload image</button>
+            <a data-logo-search="lettermark logo" target="_blank" rel="noopener noreferrer">Lettermark ↗</a>
+            <a data-logo-search="seal logo" target="_blank" rel="noopener noreferrer">Seal ↗</a>
+            <a data-logo-search="mascot logo" target="_blank" rel="noopener noreferrer">Mascot logo ↗</a>
+            <div id="drop-zone" class="drop-zone">
+              <button id="upload-button" title="Upload, paste, or drop an image in the reviewer">Upload image</button>
               <span id="upload-hint" class="sr-only" aria-live="polite"></span>
               <input type="file" id="upload" accept="image/*,.ico,.svg" hidden>
             </div>
@@ -107,6 +114,7 @@
           <details id="research-tools">
             <summary>Research tools</summary>
             <div class="research-options">
+              <a id="website" target="_blank" rel="noopener noreferrer" hidden></a>
               <div class="search-row">
                 <label for="search">Logo search</label>
                 <div class="search-controls">
@@ -174,10 +182,25 @@
     </div>
     <div class="dialog-actions">
       <a id="original" target="_blank" rel="noopener noreferrer">Open source ↗</a>
+      <button id="edit-in-chat" class="secondary" aria-keyshortcuts="C">Edit in ChatGPT <kbd>C</kbd></button>
       <button id="clear" class="secondary" hidden>Clear slot</button>
       <span id="confirm-keys" class="muted"><kbd>Enter</kbd> to save · <kbd>Esc</kbd> to cancel</span>
       <button id="choose-preview" class="primary">Use this logo</button>
     </div>
+    <p id="chat-preview-status" class="muted" role="status" hidden></p>
+  </dialog>
+  <dialog id="chat-settings-dialog" aria-labelledby="chat-settings-title">
+    <div class="dialog-header"><h2 id="chat-settings-title">ChatGPT Project</h2></div>
+    <form method="dialog" id="chat-settings-form">
+      <label for="chat-project">Project URL</label>
+      <input id="chat-project" type="url" autocomplete="off" spellcheck="false" placeholder="https://chatgpt.com/g/…/project">
+      <p class="muted">Paste the address from your Logo edits Project in ChatGPT. Leave blank to open ChatGPT directly.</p>
+      <p id="chat-settings-error" role="alert" hidden></p>
+      <div class="dialog-actions">
+        <button type="button" id="close-chat-settings">Cancel</button>
+        <button type="submit" class="primary">Save</button>
+      </div>
+    </form>
   </dialog>
 </body>
 </html>

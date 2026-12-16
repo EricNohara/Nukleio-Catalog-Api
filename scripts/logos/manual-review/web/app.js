@@ -2,7 +2,9 @@ const byId = (id) => document.getElementById(id);
 const $ = Object.fromEntries([...document.querySelectorAll("[id]")].map((node) => [node.id, node]));
 const shownAssets = new Set();
 const logoTypes = { lettermark: "Lettermark", seal: "Seal", symbol: "Symbol logo" };
+const chatLogoTypes = { lettermark: "letterbox", seal: "seal", symbol: "symbol" };
 const logoKinds = Object.keys(logoTypes);
+const targetedSearches = [...document.querySelectorAll("[data-logo-search]")];
 const slotControls = new Map();
 const colors = ["primary", "secondary"];
 const picker = document.createElement("canvas");
@@ -11,6 +13,7 @@ const pickerPixels = picker.getContext("2d", { willReadFrequently: true });
 let pickingColor;
 let activeKind = logoKinds[0];
 const researchPreference = "logo-review:auto-research";
+const chatProjectPreference = "logo-review:chat-project";
 const sample = document.createElement("canvas");
 const pixels = sample.getContext("2d", { willReadFrequently: true });
 const linear = Array.from({ length: 256 }, (_, channel) => {
@@ -29,13 +32,16 @@ let queueSignature = "";
 let publishLogSignature = "";
 let failureSignature = "";
 let previewSelection;
-let dragging = 0;
 let extensionConnected = false;
 let splitLayout = false;
 let changingLayout = false;
 let autoResearch = true;
 let researchSchool;
 let receivingResearch = false;
+let chatProject = "https://chatgpt.com/";
+let chatWindowSupported = false;
+let chatTypeSupported = false;
+let chatPaste;
 
 const fieldLabels = {
   id: "Record ID", source: "Source", source_id: "Source ID", name: "School", normalized_name: "Normalized name",
@@ -138,11 +144,11 @@ function syncControls() {
   const complete = rows.length > 0 && rows.every((school) => school.decision);
   $.publish.disabled = busy || !complete;
   for (const id of ["inspect-existing", "use-existing", "retire-existing", "restore-existing", "finish-later",
-    "publish-ready", "upload-button", "clear", "retry", "choose-preview", "reset-palette"]) byId(id).disabled = busy;
+    "publish-ready", "upload-button", "clear", "retry", "choose-preview", "edit-in-chat", "reset-palette"]) byId(id).disabled = busy;
   for (const { pick, inspect, preview } of slotControls.values()) {
     pick.disabled = inspect.disabled = preview.disabled = busy;
   }
-  $["next-school"].disabled = busy || !schoolData?.palette.ready || Boolean(schoolData.existing);
+  $["next-school"].disabled = busy || !schoolData || (!schoolData.editing && (!schoolData.palette.ready || Boolean(schoolData.existing)));
   $["open-research"].disabled = busy || changingLayout;
   $["split-review"].disabled = busy || changingLayout || (!splitLayout && !schoolData);
   $["auto-research"].disabled = splitLayout || changingLayout;
@@ -197,8 +203,9 @@ function renderPublishing() {
 function renderState() {
   const rows = state.batch?.schools ?? [];
   const followUps = state.followUps ?? [];
-  const waiting = followUps.filter((school) => school.decision === "deferred");
+  const waiting = followUps.filter((school) => school.decision === "deferred" && !school.editing);
   const ready = followUps.filter((school) => school.decision !== "deferred");
+  const pendingEdits = state.pendingEdits ?? [];
   const done = rows.filter((school) => school.decision).length;
   $["queue-title"].textContent = state.batch?.existing ? "Existing logos" : "New schools";
   $.progress.max = Math.max(rows.length, 1);
@@ -214,14 +221,34 @@ function renderState() {
   $["ready-section"].hidden = ready.length === 0;
   $["publish-ready"].hidden = !ready.some((school) => !school.inBatch);
   renderPublishing();
-  const signature = JSON.stringify([schoolId, rows, followUps]);
+  const signature = JSON.stringify([schoolId, rows, followUps, pendingEdits]);
   if (signature !== queueSignature) {
     queueSignature = signature;
     renderQueue($.queue, rows);
     renderQueue($["waiting-queue"], waiting, true);
     renderQueue($["ready-queue"], ready, true);
+    renderChatEdits(pendingEdits);
   }
   syncControls();
+}
+
+function renderChatEdits(edits) {
+  $["chat-edits-section"].hidden = !edits.length;
+  $["chat-edits"].replaceChildren(...edits.map((edit) => {
+    const row = element("div", "chat-edit");
+    const school = element("button", "chat-edit-school", edit.name);
+    school.addEventListener("click", () => { if (!busy) void openSchool(edit.school, true); });
+    const paste = element("button", "", "Paste result");
+    paste.setAttribute("aria-label", `Paste result for ${edit.name} · ${logoTypes[edit.kind]}`);
+    paste.addEventListener("click", () => void pasteChatResult(edit));
+    const cancel = element("button", "secondary", "Cancel edit");
+    cancel.addEventListener("click", () => {
+      if (chatPaste?.id === edit.id) chatPaste = undefined;
+      void mutate("cancel-chat-edit", { school: edit.school, kind: edit.kind, chatEdit: edit.id });
+    });
+    row.append(school, element("small", "muted", logoTypes[edit.kind]), paste, cancel);
+    return row;
+  }));
 }
 
 function renderQueue(container, rows, followUp = false) {
@@ -258,16 +285,15 @@ function nextSchool(after) {
     rows.slice(0, Math.max(0, index)).find((row) => !row.decision))?.id;
 }
 
-function updateSearch() {
-  $["image-search"].href = `https://www.google.com/search?${new URLSearchParams({ tbm: "isch", q: $.search.value })}`;
+function logoQuery(school, term) {
+  return [school.name, school.city, school.state, term].map((part) => part?.trim()).filter(Boolean).join(" ");
 }
 
 function sendResearchMessage(message) {
   window.postMessage({ ...message, source: "logo-review-app" }, location.origin);
 }
 
-function researchRequest(type) {
-  const query = $.search.value.trim();
+function researchRequest(type, query = $.search.value.trim()) {
   if (!schoolData || !query) return;
   researchSchool = schoolId;
   return { type, school: schoolId, query, website: $.website.hidden ? null : $.website.href };
@@ -366,7 +392,7 @@ function renderLogoControls(data) {
   $["legacy-suggestion"].textContent = oldColors.join(" · ");
   $["use-existing-label"].textContent = `Use as ${logoTypes[activeKind]}`;
   const hasSaved = data.slots.some((slot) => slot.status === "saved");
-  $["next-school"].title = data.existing ? "Assign or retire the previously saved logo first" :
+  $["next-school"].title = data.editing ? "Keep the ChatGPT edit pending and move on" : data.existing ? "Assign or retire the previously saved logo first" :
     "Finish this school and leave unused logo types blank";
   $["school-palette"].hidden = !hasSaved;
   const { value, ready } = data.palette;
@@ -381,7 +407,8 @@ function renderLogoControls(data) {
 
 function renderPreviewChoices() {
   for (const [kind, { preview }] of slotControls) preview.setAttribute("aria-pressed", String(kind === previewSelection.kind));
-  $["preview-slots"].hidden = Boolean(previewSelection.saved);
+  $["preview-slots"].hidden = Boolean(previewSelection.saved || previewSelection.chatEdit);
+  $["edit-in-chat"].hidden = Boolean(previewSelection.chatEdit);
   $.clear.hidden = !previewSelection.clearable;
   $["choose-preview"].textContent = previewSelection.saved ? (previewSelection.edit ? "Save colors" : "Done") :
     `Save ${logoTypes[previewSelection.kind].toLowerCase()}`;
@@ -391,7 +418,7 @@ function renderPreviewChoices() {
 function activateSlot(kind) {
   if (busy) return;
   if ($["preview-dialog"].open && previewSelection) {
-    if (previewSelection.saved) return;
+    if (previewSelection.saved || previewSelection.chatEdit) return;
     previewSelection.kind = kind;
     renderPreviewChoices();
     $["choose-preview"].focus();
@@ -472,15 +499,19 @@ function renderSchool(data, changed) {
   if (changed) {
     $["school-name"].textContent = school.name;
     $.category.textContent = school.category === "college" ? "College" : "High school";
-    $.location.textContent = locationOf(school);
-    $.search.value = [school.name, school.city, school.state, "logo"].map((part) => part?.trim()).filter(Boolean).join(" ");
+    const enrollment = typeof school.enrollment_count === "number" ? `${school.enrollment_count.toLocaleString()} enrolled` : "";
+    $.location.textContent = [locationOf(school), enrollment].filter(Boolean).join(" · ");
+    $.search.value = logoQuery(school, "logo");
+    for (const link of targetedSearches) {
+      const q = logoQuery(school, link.dataset.logoSearch);
+      link.href = `https://www.google.com/search?${new URLSearchParams({ tbm: "isch", q })}`;
+    }
     $["copy-status"].textContent = "";
     $.copy.textContent = "Copy";
     $["record-details"].open = false;
     $["school-details"].replaceChildren(...Object.entries(school).filter(([key, value]) => key !== "logo_url" && !key.endsWith("_logo_url") && value !== null && value !== "")
       .flatMap(([key, value]) => [element("dt", "", fieldLabels[key] ?? key.replaceAll("_", " ")),
         element("dd", "", key === "is_active" ? (value ? "Yes" : "No") : String(value))]));
-    updateSearch();
   }
   const link = website(data.website ?? school.website);
   $.website.hidden = !link;
@@ -552,6 +583,7 @@ function preparePreview({ image, description, source, background = "light", conf
   $["dialog-image"].dataset.autoBackground = background;
   $["large-image"].src = image;
   $["large-metadata"].textContent = description;
+  $["chat-preview-status"].hidden = true;
   $.original.hidden = !source;
   if (source) $.original.href = source.href;
   renderPreviewChoices();
@@ -622,10 +654,13 @@ function readColorEdits() {
 }
 
 function discardPreview(selection) {
-  if (selection?.staged) void api("discard-staged", selection, postOptions()).catch(() => {});
+  if (selection?.staged) {
+    const { school, batch, staged } = selection;
+    void api("discard-staged", { school, batch, staged }, postOptions()).catch(() => {});
+  }
 }
 
-async function previewUpload(body, source) {
+async function previewUpload(body, source, chatResult) {
   if (!schoolId || busy || $["preview-dialog"].open) return;
   const scope = { school: schoolId, batch: state.batch?.id ?? "" };
   busy = true;
@@ -637,7 +672,7 @@ async function previewUpload(body, source) {
   try {
     const referer = source ? source.origin + source.pathname : undefined;
     const { staged, suggestion } = await api("stage", referer ? { ...scope, referer } : scope, postOptions(body));
-    previewSelection = { ...scope, staged, kind: activeKind, suggestion };
+    previewSelection = { ...scope, staged, kind: activeKind, suggestion, ...chatResult };
     const school = schoolData?.school;
     const description = school ? [school.name, locationOf(school)].filter(Boolean).join(" · ") : "";
     preparePreview({ image: apiPath("staged", previewSelection), description, source, confirm: true });
@@ -656,23 +691,99 @@ async function previewUpload(body, source) {
   if ($["preview-dialog"].open) $["choose-preview"].focus();
 }
 
+async function startChatEdit() {
+  const selection = previewSelection;
+  const image = $["large-image"];
+  if (!selection || busy || !image.naturalWidth) return;
+  const status = $["chat-preview-status"];
+  status.hidden = false;
+  status.textContent = "Copying image…";
+  $["edit-in-chat"].disabled = true;
+  const kind = selection.kind;
+  const chatType = chatLogoTypes[kind];
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = image.naturalWidth;
+    canvas.height = image.naturalHeight;
+    canvas.getContext("2d").drawImage(image, 0, 0);
+    const png = new Promise((resolve, reject) => canvas.toBlob((blob) => {
+      if (blob) resolve(blob);
+      else reject(new Error("Could not copy this image."));
+    }, "image/png"));
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
+    if (previewSelection !== selection) return;
+    if (!await mutate("start-chat-edit", { kind })) throw new Error($.error.textContent);
+    $["preview-dialog"].close();
+    $["next-school"].focus();
+    $["chat-project-link"].textContent = `Open ChatGPT ↗ · Paste image and type “${chatType}” if needed`;
+    if (!chatTypeSupported) error(`Image copied. Reload the School Logo Review extension to fill “${chatType}” automatically.`);
+    if (chatWindowSupported) sendResearchMessage({ type: "open-chatgpt", url: chatProject, chatType });
+    else window.open(chatProject, "_blank", "noopener,noreferrer");
+  } catch (reason) {
+    status.textContent = reason.message || "Chrome could not copy the image.";
+  } finally {
+    $["edit-in-chat"].disabled = busy;
+  }
+}
+
+async function previewChatResult(edit, image) {
+  if (busy || receivingResearch || $["preview-dialog"].open || !state.pendingEdits?.some(({ id }) => id === edit.id)) return;
+  const returnSchool = schoolId;
+  chatPaste = undefined;
+  receivingResearch = true;
+  try {
+    await openSchool(edit.school);
+    if (schoolId !== edit.school || !schoolData) return;
+    await previewUpload(image, undefined, { kind: edit.kind, chatEdit: edit.id, returnSchool });
+    if (!$["preview-dialog"].open) await returnFromChatResult(returnSchool);
+  } finally {
+    receivingResearch = false;
+  }
+}
+
+function returnFromChatResult(id) {
+  return openSchool(id && inReview(id) ? id : nextSchool());
+}
+
+async function pasteChatResult(edit) {
+  if (busy || receivingResearch || $["preview-dialog"].open) return;
+  chatPaste = edit;
+  error("");
+  try {
+    for (const item of await navigator.clipboard.read()) {
+      const type = item.types.find((value) => value.startsWith("image/"));
+      if (!type) continue;
+      const image = await item.getType(type);
+      if (chatPaste === edit) await previewChatResult(edit, image);
+      return;
+    }
+  } catch { /* The regular paste event is also available. */ }
+  if (chatPaste === edit) error(`Copy the ChatGPT image and press Ctrl+V here for ${edit.name}.`);
+}
+
 async function openSchool(id, focus = false) {
   const version = mutationVersion;
   const changed = schoolId !== id || !schoolData;
   if (schoolId !== id) researchSchool = undefined;
   schoolId = id;
-  if (focus) error("");
+  if (focus) {
+    chatPaste = undefined;
+    error("");
+  }
   if (changed) {
     schoolData = undefined;
     shownAssets.clear();
     $["asset-grid"].replaceChildren();
     $["school-panel"].hidden = true;
     $.placeholder.hidden = false;
-    $.placeholder.textContent = id ? "Opening school…" : state.batch ? "Batch reviewed. Publish it to open the next batch." :
+    $.placeholder.textContent = id ? "Opening school…" : state.batch ? "Batch reviewed. Press Enter to publish and open the next batch." :
       state.followUps?.length ? "Open a school from the sidebar to finish a deferred logo." : "All schools in this local queue have been reviewed.";
     renderState();
   }
-  if (!id) return;
+  if (!id) {
+    if (focus && !$.publish.disabled) $.publish.focus({ preventScroll: true });
+    return;
+  }
   try {
     const data = await api("school", { school: id });
     if (schoolId !== id || mutationVersion !== version || !inReview(id)) return;
@@ -741,19 +852,20 @@ async function mutate(action, params = {}, advance = false) {
     syncControls();
     maybeOpenResearch();
     if (advance && current === schoolId && !$["next-school"].disabled) $["next-school"].focus({ preventScroll: true });
+    else if (!schoolId && !$.publish.disabled) $.publish.focus({ preventScroll: true });
   }
 }
 
 function advanceSchool() {
   if (busy || !schoolData || $["next-school"].disabled) return;
-  if (schoolData.decided === "logo" || schoolData.decided === "no-logo") {
+  if (schoolData.editing || schoolData.decided === "logo" || schoolData.decided === "no-logo") {
     return openSchool(nextSchool(schoolId), true);
   }
   return mutate("finish-school");
 }
 
 function imagePayload(transfer) {
-  const file = [...transfer.files].find((value) => value.type.startsWith("image/") || /\.(?:ico|svg)$/i.test(value.name));
+  const file = [...transfer.files].find((value) => value.type.startsWith("image/") || /\.(?:png|jpe?g|webp|gif|avif|heic|heif|ico|svg)$/i.test(value.name));
   if (file) return file;
   const html = transfer.getData("text/html");
   const copied = html ? new DOMParser().parseFromString(html, "text/html").querySelector("img[src]")?.getAttribute("src") : "";
@@ -761,7 +873,16 @@ function imagePayload(transfer) {
   return [copied, text].find((value) => value && /^(?:https?:\/\/|data:image\/)/i.test(value));
 }
 
-$.search.addEventListener("input", updateSearch);
+for (const link of targetedSearches) {
+  link.addEventListener("click", (event) => {
+    if (!extensionConnected || !schoolData || busy || changingLayout ||
+        event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    const request = researchRequest("open-research", logoQuery(schoolData.school, link.dataset.logoSearch));
+    if (!request) return;
+    event.preventDefault();
+    sendResearchMessage({ ...request, focusSearch: true });
+  });
+}
 $.copy.addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText($.search.value);
@@ -779,6 +900,26 @@ $["retire-existing"].addEventListener("click", () => void mutate("retire-legacy"
 $["restore-existing"].addEventListener("click", () => void mutate("retire-legacy", { restore: "1" }));
 $["reset-palette"].addEventListener("click", () => void mutate("palette"));
 $["finish-later"].addEventListener("click", () => void mutate("finish-later"));
+$["edit-in-chat"].addEventListener("click", () => void startChatEdit());
+$["chat-settings"].addEventListener("click", () => {
+  $["chat-project"].value = chatProject === "https://chatgpt.com/" ? "" : chatProject;
+  $["chat-settings-error"].hidden = true;
+  $["chat-settings-dialog"].showModal();
+});
+$["close-chat-settings"].addEventListener("click", () => $["chat-settings-dialog"].close());
+$["chat-settings-form"].addEventListener("submit", (event) => {
+  event.preventDefault();
+  const url = website($["chat-project"].value.trim() || "https://chatgpt.com/");
+  if (!url || url.origin !== "https://chatgpt.com" || /^\/share(?:\/|$)/.test(url.pathname)) {
+    $["chat-settings-error"].textContent = "Use the private Project address from chatgpt.com.";
+    $["chat-settings-error"].hidden = false;
+    return;
+  }
+  chatProject = url.href;
+  $["chat-project-link"].href = chatProject;
+  try { localStorage.setItem(chatProjectPreference, chatProject); } catch { /* Applies until page reload. */ }
+  $["chat-settings-dialog"].close();
+});
 $.clear.addEventListener("click", () => {
   if (!previewSelection?.clearable || previewSelection.school !== schoolId || busy) return;
   const { kind } = previewSelection;
@@ -817,15 +958,18 @@ $["preview-dialog"].addEventListener("cancel", (event) => {
 });
 $["close-preview"].addEventListener("click", () => $["preview-dialog"].close());
 $["preview-dialog"].addEventListener("close", () => {
-  discardPreview(previewSelection);
+  if ($["preview-dialog"].open) return;
+  const selection = previewSelection;
+  discardPreview(selection);
   previewSelection = undefined;
   $["large-image"].removeAttribute("src");
+  if (selection?.chatEdit) void returnFromChatResult(selection.returnSchool);
 });
 $["choose-preview"].addEventListener("click", async () => {
   const selection = previewSelection;
   if (!selection || busy) return;
-  const { kind, asset, staged, existing, saved, edit } = selection;
-  const params = { kind, ...(asset ? { asset } : staged ? { staged } : {}) };
+  const { kind, asset, staged, existing, saved, edit, chatEdit } = selection;
+  const params = { kind, ...(asset ? { asset } : staged ? { staged } : {}), ...(chatEdit ? { chatEdit } : {}) };
   if (edit) {
     params.palette = edit.mode;
     if (edit.mode === "manual") {
@@ -848,21 +992,36 @@ $["choose-preview"].addEventListener("click", async () => {
     return;
   }
   if (saved && !edit) return;
-  if (!await mutate(saved ? "palette" : existing ? "use-existing" : "select", params, true)) discardPreview(selection);
+  if (!await mutate(saved ? "palette" : existing ? "use-existing" : "select", params, !chatEdit)) discardPreview(selection);
+  else if (chatEdit) await returnFromChatResult(selection.returnSchool);
 });
 
 document.addEventListener("keydown", (event) => {
-  if (!schoolData || busy || event.repeat || event.ctrlKey || event.metaKey || event.altKey ||
+  if (busy || $["chat-settings-dialog"].open || event.repeat || event.ctrlKey || event.metaKey || event.altKey ||
       event.target.closest("input, textarea, select, [contenteditable]")) return;
+  const control = event.target.closest("button, a, summary");
+  if (!schoolData) {
+    if (!schoolId && event.key === "Enter" && !$.publish.disabled && (!control || control === $.publish)) {
+      event.preventDefault();
+      $.publish.click();
+    }
+    return;
+  }
+  const preview = $["preview-dialog"].open;
+  const chat = $["edit-in-chat"];
+  if (preview && event.key.toLowerCase() === "c" && !chat.hidden && !chat.disabled) {
+    event.preventDefault();
+    chat.click();
+    return;
+  }
   const kind = /^[123]$/.test(event.key) ? logoKinds[Number(event.key) - 1] : undefined;
   if (kind) {
     event.preventDefault();
     activateSlot(kind);
     return;
   }
-  if (event.key !== "Enter" || $["preview-dialog"].open) return;
-  const control = event.target.closest("button, a, summary");
-  if (schoolData.existing && (!control || control.matches('.slot-pick[aria-pressed="true"]'))) {
+  if (event.key !== "Enter" || preview) return;
+  if (schoolData.existing && !schoolData.editing && (!control || control.matches('.slot-pick[aria-pressed="true"]'))) {
     event.preventDefault();
     $["use-existing"].click();
   } else if (!$["next-school"].disabled && (!control || control === $["next-school"])) {
@@ -876,36 +1035,46 @@ $.upload.addEventListener("change", () => {
   if (file) void previewUpload(file);
   $.upload.value = "";
 });
+function previewTransfer(transfer) {
+  const value = transfer && imagePayload(transfer);
+  if (!value) return false;
+  if (chatPaste) void previewChatResult(chatPaste, value);
+  else void previewUpload(value);
+  return true;
+}
+
 document.addEventListener("paste", (event) => {
-  if (!schoolId || busy || $["preview-dialog"].open || event.target.closest("input, textarea, [contenteditable]")) return;
-  const value = event.clipboardData && imagePayload(event.clipboardData);
-  if (value) {
-    event.preventDefault();
-    void previewUpload(value);
-  }
+  if ((!schoolId && !chatPaste) || busy || $["preview-dialog"].open || event.target.closest("input, textarea, [contenteditable]")) return;
+  if (previewTransfer(event.clipboardData)) event.preventDefault();
 });
-$["drop-zone"].addEventListener("dragenter", (event) => {
+const dragTypes = new Set(["Files", "text/uri-list", "text/html"]);
+document.addEventListener("dragover", (event) => {
+  if (!event.dataTransfer?.types.some((type) => dragTypes.has(type))) return;
   event.preventDefault();
-  dragging++;
-  $["drop-zone"].classList.add("dragging");
+  const accepted = Boolean((schoolId || chatPaste) && !busy && !$["preview-dialog"].open && !$["chat-settings-dialog"].open);
+  event.dataTransfer.dropEffect = accepted ? "copy" : "none";
+  $["drop-zone"].classList.toggle("dragging", accepted);
 });
-$["drop-zone"].addEventListener("dragover", (event) => event.preventDefault());
-$["drop-zone"].addEventListener("dragleave", () => {
-  if (--dragging <= 0) $["drop-zone"].classList.remove("dragging");
+document.addEventListener("dragleave", (event) => {
+  if (!event.relatedTarget) $["drop-zone"].classList.remove("dragging");
 });
-$["drop-zone"].addEventListener("drop", (event) => {
+document.addEventListener("drop", (event) => {
+  if (!event.dataTransfer?.types.some((type) => dragTypes.has(type))) return;
   event.preventDefault();
-  dragging = 0;
   $["drop-zone"].classList.remove("dragging");
-  const payload = event.dataTransfer && imagePayload(event.dataTransfer);
-  if (payload) void previewUpload(payload);
-  else error("Drop an image file or a direct image address.");
+  if ((!schoolId && !chatPaste) || busy || $["preview-dialog"].open || $["chat-settings-dialog"].open) return;
+  if (!previewTransfer(event.dataTransfer)) error("Drop an image file or a direct image address.");
 });
 
 createLogoControls();
 appearance("theme", [$.theme]);
 appearance("imageBackground", [$["image-background"], $["dialog-background"]]);
 try { autoResearch = localStorage.getItem(researchPreference) !== "off"; } catch { /* The default still applies. */ }
+try {
+  const saved = website(localStorage.getItem(chatProjectPreference));
+  if (saved?.origin === "https://chatgpt.com") chatProject = saved.href;
+} catch { /* Use the default ChatGPT address. */ }
+$["chat-project-link"].href = chatProject;
 $["auto-research"].checked = autoResearch;
 $["auto-research"].addEventListener("change", () => {
   autoResearch = $["auto-research"].checked;
@@ -924,7 +1093,11 @@ window.addEventListener("message", (event) => {
     splitLayout = message.split === true;
     document.body.classList.toggle("split-layout", splitLayout);
     $["research-controls"].hidden = false;
-    if (message.type === "connected") $["research-image-hint"].hidden = message.imageGesture !== true;
+    if (message.type === "connected") {
+      $["research-image-hint"].hidden = message.imageGesture !== true;
+      chatWindowSupported = message.chatWindow === true;
+      chatTypeSupported = message.chatType === true;
+    }
     $["split-review"].hidden = typeof message.split !== "boolean";
     $["split-review"].textContent = splitLayout ? "Restore layout" : "Split review";
     $["auto-research"].checked = splitLayout || autoResearch;
@@ -935,6 +1108,8 @@ window.addEventListener("message", (event) => {
     void receiveResearchImage(message);
   } else if (message.type === "disconnected") {
     extensionConnected = false;
+    chatWindowSupported = false;
+    chatTypeSupported = false;
     changingLayout = false;
     document.body.classList.remove("split-layout");
     $["research-controls"].hidden = true;

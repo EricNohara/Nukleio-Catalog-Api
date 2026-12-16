@@ -35,12 +35,13 @@ type Draft = {
   approvedPalette?: SchoolPalette;
   finished?: boolean;
   deferred?: true;
+  chatEdits?: Partial<Record<LogoKind, string>>;
   skipped?: true;
   status?: "queued" | "failed" | "published";
   error?: string;
 };
 type Batch = { id: string; schools: string[]; existing: boolean };
-type State = { version: 3; drafts: Record<string, Draft>; legacy: Record<string, LegacySelection>; batch?: Batch; next?: Batch };
+type State = { version: 3; drafts: Record<string, Draft>; legacy: Record<string, LegacySelection>; batch?: Batch; next?: Batch; queueByEnrollment?: true };
 type PriorState = Omit<State, "version"> & { version: 2 };
 
 type ImageFiles = { full: Buffer; thumbnail: Buffer };
@@ -66,6 +67,10 @@ type PublishEvent = { time: string; text: string; failed: boolean };
 
 function decisionKey(school: SchoolIdentity): string {
   return JSON.stringify([school.source, school.source_id]);
+}
+
+function enrollmentRank(school: School): number {
+  return typeof school.enrollment_count === "number" ? school.enrollment_count : -1;
 }
 
 function legacyState(state: LegacyState): State {
@@ -161,7 +166,8 @@ export class Review {
     this.selectedDir = path.join(storage, "selected");
     mkdirSync(this.selectedDir, { recursive: true });
     this.schoolById = new Map(schools.map((school) => [school.id, school]));
-    this.schoolByKey = new Map(schools.map((school) => [decisionKey(school), school]));
+    const ranked = [...schools].sort((left, right) => enrollmentRank(right) - enrollmentRank(left));
+    this.schoolByKey = new Map(ranked.map((school) => [decisionKey(school), school]));
     const saved = existsSync(this.stateFile) ? JSON.parse(readFileSync(this.stateFile, "utf8")) as State | PriorState | LegacyState : undefined;
     if (saved && "version" in saved) {
       this.state = saved.version === 3 ? saved : { version: 3, legacy: saved.legacy, drafts: Object.fromEntries(
@@ -182,6 +188,15 @@ export class Review {
   }
 
   start(): void {
+    if (!this.state.queueByEnrollment) {
+      this.save((state) => {
+        if (state.batch && !state.batch.existing) {
+          state.batch.schools = state.batch.schools.filter((key) => state.drafts[key]);
+        }
+        if (!state.next?.existing) delete state.next;
+        state.queueByEnrollment = true;
+      });
+    }
     this.fillBatches();
     const queued = this.publishJobs("queued").length;
     if (queued) this.logPublishing(`Resuming ${queued} queued ${queued === 1 ? "school" : "schools"}.`);
@@ -208,7 +223,7 @@ export class Review {
       const fresh: string[] = [];
       for (const [key, school] of this.schoolByKey) {
         const draft = this.state.drafts[key];
-        if (assigned.has(key) || draft?.status || draft?.deferred || draft?.skipped || this.completedInCatalog(school)) continue;
+        if (assigned.has(key) || draft?.status || this.isFollowUp(draft) || draft?.skipped || this.completedInCatalog(school)) continue;
         const list = this.existingLogo(school, draft) || school.logo_reviewed_at || Object.values(this.logoSlots(school, draft)).some(Boolean) ? existing : fresh;
         if (list.length < BATCH_SIZE * 2) list.push(key);
         if (existing.length >= BATCH_SIZE * 2 && fresh.length >= BATCH_SIZE * 2) break;
@@ -221,6 +236,9 @@ export class Review {
         if (!state.batch?.schools.length) state.batch = state.next?.schools.length ? state.next : undefined;
         if (state.batch === state.next) state.next = undefined;
         state.batch ??= nextBatch();
+        if (state.batch && !state.batch.existing && !state.next?.existing && !existing.length) {
+          state.batch.schools.push(...fresh.splice(0, BATCH_SIZE - state.batch.schools.length));
+        }
         if (!state.next?.schools.length) state.next = nextBatch();
       });
     }
@@ -367,7 +385,7 @@ export class Review {
   }
 
   private readyToPublish(school: School, draft?: Draft): boolean {
-    if (this.pendingLegacy(school, draft)) return false;
+    if (draft?.chatEdits || this.pendingLegacy(school, draft)) return false;
     const slots = this.logoSlots(school, draft);
     const finished = draft?.finished ?? LOGO_KINDS.every((kind) => slots[kind] !== undefined);
     if (!Object.values(slots).some(Boolean)) return finished;
@@ -377,11 +395,11 @@ export class Review {
   private decision(school: School): "logo" | "no-logo" | "deferred" | undefined {
     const draft = this.state.drafts[decisionKey(school)];
     if (this.readyToPublish(school, draft)) return Object.values(this.logoSlots(school, draft)).some(Boolean) ? "logo" : "no-logo";
-    return draft?.deferred ? "deferred" : undefined;
+    return this.isFollowUp(draft) ? "deferred" : undefined;
   }
 
   private isFollowUp(draft: Draft | undefined): boolean {
-    return Boolean(draft?.deferred && !draft.status);
+    return Boolean((draft?.deferred || draft?.chatEdits) && !draft.status);
   }
 
   private publishJobs(status: Draft["status"]) {
@@ -402,11 +420,16 @@ export class Review {
       processed: run.filter((status) => status !== "queued").length,
       failed: run.filter((status) => status === "failed").length,
     } : undefined;
+    const pendingEdits: Array<{ id: string; school: string; name: string; kind: LogoKind }> = [];
     const followUps = Object.entries(drafts).flatMap(([key, draft]) => {
       const school = this.schoolByKey.get(key);
       if (!school || !this.isFollowUp(draft)) return [];
+      for (const kind of LOGO_KINDS) {
+        const id = draft.chatEdits?.[kind];
+        if (id) pendingEdits.push({ id, school: school.id, name: school.name, kind });
+      }
       return [{ id: school.id, name: school.name, city: school.city, state: school.state,
-        decision: this.decision(school), inBatch: batch?.schools.includes(key) ?? false }];
+        decision: this.decision(school), inBatch: batch?.schools.includes(key) ?? false, editing: Boolean(draft.chatEdits) }];
     });
     const upcoming = next?.schools.map((key) => this.preparationStatus(this.reviews.get(this.schoolByKey.get(key)!.id)!));
     return {
@@ -421,6 +444,7 @@ export class Review {
       next: upcoming && { total: upcoming.length, ready: upcoming.filter((review) => review.reviewable).length,
         scanning: upcoming.filter((review) => review.status === "crawling").length, manual: upcoming.filter((review) => review.needsResearch).length },
       followUps,
+      pendingEdits,
       publishing: this.publishJobs("queued").length,
       published: this.publishJobs("published").length,
       publishProgress,
@@ -466,7 +490,8 @@ export class Review {
       school: { ...school, lettermark_logo_url: slots[0].url,
         seal_logo_url: slots[1].url, symbol_logo_url: slots[2].url },
       pages: inventory.pages, notes: [...inventory.notes], status, reviewable, needsResearch, website: inventory.root,
-      decided: this.decision(school), deferred: this.isFollowUp(draft), readyFollowUp: this.isFollowUp(draft) && this.readyToPublish(school, draft),
+      decided: this.decision(school), deferred: this.isFollowUp(draft), editing: Boolean(draft?.chatEdits),
+      readyFollowUp: this.isFollowUp(draft) && this.readyToPublish(school, draft),
       slots, existing, retiredLegacy: Boolean(draft?.retireLegacy),
       palette, palettePriority: PALETTE_PRIORITY,
       assets: assets.map(({ id: assetId, url, page, source, metadata }) =>
@@ -600,11 +625,19 @@ async stageImage(id: string, batch: string, input: ManualImage): Promise<string>
     }
   }
 
-  async select(id: string, batch: string, kind: LogoKind, input: { asset: string } | { staged: string }, edit?: PaletteEdit): Promise<void> {
-    const { school } = this.schoolReview(id, batch);
+  async select(id: string, batch: string, kind: LogoKind, input: { asset: string } | { staged: string }, edit?: PaletteEdit, chatEdit?: string): Promise<void> {
+    const { school, key } = this.schoolReview(id, batch);
+    if (chatEdit && (!("staged" in input) || this.state.drafts[key]?.chatEdits?.[kind] !== chatEdit)) {
+      throw new ReviewError(409, "That ChatGPT edit is no longer pending for this slot.");
+    }
     const staged = "staged" in input ? this.getStaged(id, batch, input.staged) : undefined;
     const bytes = "asset" in input ? await this.image(id, input.asset, true) : staged!.bytes;
     const suggestion = staged?.suggestion ?? await suggestPalette(bytes);
+    if (chatEdit) {
+      // Follow-ups reopened after a restart may need to load their previously saved marks.
+      const choices = Object.values(this.logoSlots(school, this.state.drafts[key]));
+      await Promise.all(choices.flatMap((choice) => choice ? [this.logoSuggestion(school, choice).result] : []));
+    }
     const file = createHash("sha256").update(school.id).update(bytes).digest("hex") + ".webp";
     const logo = { file };
     await writeFile(path.join(this.selectedDir, file), bytes, { flush: true });
@@ -616,8 +649,32 @@ async stageImage(id: string, batch: string, input: ManualImage): Promise<string>
       if (other) throw new ReviewError(409, `This image is already saved as the ${other}.`);
       this.paletteAfterEdit(draft, kind, edit, suggestion);
       draft.slots[kind] = logo;
+      if (chatEdit) this.removeChatEdit(draft, key, kind, chatEdit, true);
     }, true);
     if ("staged" in input) this.discardStaged(id, batch, input.staged);
+  }
+
+  startChatEdit(id: string, batch: string, kind: LogoKind): void {
+    const { school } = this.schoolReview(id, batch);
+    this.editDraft(school, (draft) => {
+      (draft.chatEdits ??= {})[kind] = randomUUID();
+    });
+  }
+
+  cancelChatEdit(id: string, batch: string, kind: LogoKind, edit: string): void {
+    const { school, key } = this.schoolReview(id, batch);
+    this.editDraft(school, (draft) => this.removeChatEdit(draft, key, kind, edit, false));
+  }
+
+  private removeChatEdit(draft: Draft, key: string, kind: LogoKind, edit: string, accepted: boolean): void {
+    if (!draft.chatEdits || draft.chatEdits[kind] !== edit) {
+      throw new ReviewError(409, "That ChatGPT edit is no longer pending for this slot.");
+    }
+    delete draft.chatEdits[kind];
+    if (Object.keys(draft.chatEdits).length) return;
+    delete draft.chatEdits;
+    if (!this.state.batch?.schools.includes(key)) draft.deferred = true;
+    if (accepted && draft.deferred) draft.finished = true;
   }
 
   async useExisting(id: string, batch: string, kind: LogoKind, edit?: PaletteEdit): Promise<void> {

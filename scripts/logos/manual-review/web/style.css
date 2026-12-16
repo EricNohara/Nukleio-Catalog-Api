@@ -100,6 +100,12 @@ progress { width: 100%; height: 6px; grid-column: 1 / -1; accent-color: var(--ac
 .follow-up { padding: 8px 0 10px; margin: 0 0 8px; border-bottom: 1px solid var(--border); }
 .follow-up h2 { padding: 0 9px 5px; font-size: 13px; }
 .follow-up button:not(.queue-entry) { margin: 6px 9px 0; font-size: 12px; }
+.chat-edit { display: grid; grid-template-columns: 1fr 1fr; gap: 4px; padding: 5px 9px; align-items: start; }
+.chat-edit > small, .chat-edit > .chat-edit-school { grid-column: 1 / -1; }
+.follow-up .chat-edit button { margin: 0; }
+.chat-edit .chat-edit-school { padding: 2px 0; text-align: left; border-color: transparent; background: transparent; }
+#chat-project-link { display: inline-block; margin: 5px 9px; font-size: 12px; }
+#chat-project { width: 100%; margin: 6px 0; }
 .next-status { margin: 15px 9px 0; padding-top: 12px; border-top: 1px solid var(--border); }
 .publishing-activity { margin: 0 9px 12px; padding: 9px 0; border-block: 1px solid var(--border); font-size: 12px; overflow-wrap: anywhere; }
 #publish-status { font-weight: 650; }
@@ -196,6 +202,7 @@ summary { cursor: pointer; color: var(--accent); font-weight: 600; }
 dialog { width: min(620px, calc(100vw - 36px)); border: 1px solid var(--border); border-radius: 12px; padding: 18px; color: inherit; background: var(--surface); }
 dialog::backdrop { background: #142521a0; }
 .dialog-header, .dialog-actions { display: flex; align-items: center; justify-content: space-between; gap: 14px; }
+.dialog-actions { flex-wrap: wrap; }
 .dialog-image { margin: 12px 0; padding: 15px; display: grid; place-items: center; min-height: 180px; border-radius: 8px; }
 .dialog-image img { max-width: 100%; max-height: min(43vh, 480px); object-fit: contain; }
 .confirmation-preview { border: 1px solid var(--border); }
@@ -216,7 +223,7 @@ dialog::backdrop { background: #142521a0; }
 
 @media (max-width: 470px) {
   .topbar { gap: 8px; }
-  .toolbar { gap: 7px; }
+  .toolbar { gap: 7px; max-width: 100%; flex-wrap: wrap; }
   .toolbar .view-setting { flex-direction: column; gap: 1px; font-size: 11px; }
   .section-header { grid-template-columns: 1fr; }
   .logo-slot > .slot-pick { align-items: start; flex-direction: column-reverse; }
